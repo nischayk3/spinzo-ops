@@ -1,16 +1,18 @@
 import { useEffect, useRef } from 'react';
+import { AppState, Platform } from 'react-native';
 import * as Location from 'expo-location';
 import { doc, updateDoc, db } from '../config/firebase';
 import { useAuthStore } from '../store/authStore';
 import { useOpsStaffStore } from '../store/opsStaffStore';
 import { haversineMeters, LatLng } from './storeGeo';
 
-// 2-minute cadence: low battery, low Firestore write load (~30 writes/hour/rider)
-const SYNC_INTERVAL_MS = 2 * 60 * 1000;
-// Minimum 60-second throttle guard to guarantee no rapid-fire write loops
-const MIN_THROTTLE_MS = 60 * 1000;
-// Minimum movement threshold (meters) before transmitting a new GPS update
-const MIN_DISTANCE_METERS = 25;
+// Emit live GPS every 15s (or when moved >= 15m) while rider is en route to pickup.
+const MIN_THROTTLE_MS = 15 * 1000;
+const FALLBACK_POLL_MS = 30 * 1000;
+const MIN_DISTANCE_METERS = 15;
+
+const isEnRoutePickup = (status?: string) =>
+  status === 'pending' || status === 'assigned' || status === 'accepted';
 
 export function useRiderLocationSync() {
   const user = useAuthStore(state => state.user);
@@ -20,102 +22,188 @@ export function useRiderLocationSync() {
   const isSyncingRef = useRef(false);
   const lastSyncTimeRef = useRef(0);
   const lastCoordsRef = useRef<LatLng | null>(null);
+  const seededOrdersRef = useRef<Set<string>>(new Set());
   const myTasksRef = useRef(myTasks);
   myTasksRef.current = myTasks;
 
-  // Stable primitive key that ONLY changes when en-route pickups are added, removed, or change status.
+  // Stable primitive key that changes when en-route pickups are added, removed, or resolve userId/status.
   const activeTasksKey = myTasks
-    .filter(t => t.status === 'pending' || t.status === 'assigned')
-    .map(t => `${t.id}:${t.status}`)
+    .filter(t => isEnRoutePickup(t.status))
+    .map(t => `${t.orderId || t.id}:${t.userId || ''}:${t.status}`)
     .sort()
     .join(',');
 
   useEffect(() => {
-    // Only run for authenticated riders on active shift
     if (!user?.id || activeRole !== 'rider') {
       lastCoordsRef.current = null;
+      seededOrdersRef.current.clear();
       return;
     }
 
-    // Active pickups en route to customer (for customer live map broadcast)
-    const enRoutePickups = myTasksRef.current.filter(
-      t => t.status === 'pending' || t.status === 'assigned'
-    );
-
-    // If rider has no active en-route pickups, do nothing (zero battery/writes)
+    const enRoutePickups = myTasksRef.current.filter(t => isEnRoutePickup(t.status));
     if (enRoutePickups.length === 0) {
       lastCoordsRef.current = null;
+      seededOrdersRef.current.clear();
       return;
     }
 
-    // New/changed en-route pickup set should receive an initial location once throttle permits
-    lastCoordsRef.current = null;
+    // Prune completed/removed orders from seeded set
+    const activeIds = new Set(enRoutePickups.map(t => t.orderId || t.id));
+    seededOrdersRef.current.forEach(oid => {
+      if (!activeIds.has(oid)) seededOrdersRef.current.delete(oid);
+    });
 
-    const broadcastLocation = async () => {
-      if (isSyncingRef.current) return;
+    let cancelled = false;
+    let watchSub: Location.LocationSubscription | null = null;
+
+    const pushCoords = async (coords: LatLng, force = false) => {
+      if (cancelled || isSyncingRef.current) return;
+
+      const currentEnRoute = myTasksRef.current.filter(
+        t => isEnRoutePickup(t.status) && Boolean(t.userId) && Boolean(t.orderId || t.id)
+      );
+      if (currentEnRoute.length === 0) return;
+
       const now = Date.now();
-      // Enforce strict throttle guard so writes cannot loop
-      if (now - lastSyncTimeRef.current < MIN_THROTTLE_MS && lastSyncTimeRef.current !== 0) {
+      const unseededTasks = currentEnRoute.filter(
+        t => !seededOrdersRef.current.has(t.orderId || t.id)
+      );
+      const hasUnseeded = unseededTasks.length > 0;
+
+      // Throttle routine updates unless forced or a newly assigned order needs its first GPS point
+      if (!force && !hasUnseeded && lastSyncTimeRef.current !== 0 && now - lastSyncTimeRef.current < MIN_THROTTLE_MS) {
         return;
       }
 
+      const movedEnough =
+        !lastCoordsRef.current ||
+        haversineMeters(lastCoordsRef.current, coords) >= MIN_DISTANCE_METERS;
+
+      if (!force && !hasUnseeded && !movedEnough) {
+        return;
+      }
+
+      // If rider hasn't moved enough, only seed newly assigned orders; otherwise update all active orders.
+      const targets = movedEnough || force ? currentEnRoute : unseededTasks;
+
       isSyncingRef.current = true;
-      lastSyncTimeRef.current = now;
-
       try {
-        // Request/check permission
-        const { status } = await Location.getForegroundPermissionsAsync();
-        if (status !== 'granted') {
-          return;
-        }
+        const locPayload = {
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          updatedAt: now,
+        };
 
-        // Get location with 5s timeout fallback
-        const position = await Promise.race([
-          Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
-        ]).then(async (pos) => {
-          if (pos) return pos;
-          return await Location.getLastKnownPositionAsync();
+        const results = await Promise.allSettled(
+          targets.map(async (task) => {
+            const oid = task.orderId || task.id;
+            await updateDoc(doc(db, 'users', task.userId!, 'orders', oid), {
+              riderLocation: locPayload,
+            });
+            return oid;
+          })
+        );
+
+        let anySucceeded = false;
+        results.forEach((res, idx) => {
+          if (res.status === 'fulfilled') {
+            anySucceeded = true;
+            seededOrdersRef.current.add(res.value);
+          } else {
+            const oid = targets[idx]?.orderId || targets[idx]?.id;
+            console.warn(`[riderLocationSync] Failed to update order ${oid}:`, res.reason);
+          }
         });
 
-        if (!position?.coords) return;
-
-        const { latitude, longitude } = position.coords;
-        const newCoords: LatLng = { latitude, longitude };
-        if (
-          lastCoordsRef.current &&
-          haversineMeters(lastCoordsRef.current, newCoords) < MIN_DISTANCE_METERS
-        ) {
-          return;
+        // Only advance throttle & cached coords after at least one write succeeded
+        if (anySucceeded) {
+          lastCoordsRef.current = coords;
+          lastSyncTimeRef.current = now;
         }
-        lastCoordsRef.current = newCoords;
-
-        const locPayload = { latitude, longitude, updatedAt: now };
-
-        // Update customer order docs ONLY while rider is en route for pickup
-        const currentEnRoute = myTasksRef.current.filter(
-          t => t.status === 'pending' || t.status === 'assigned'
-        );
-        for (const task of currentEnRoute) {
-          if (task.userId && task.orderId) {
-            updateDoc(doc(db, 'users', task.userId, 'orders', task.orderId), {
-              riderLocation: locPayload,
-            }).catch(() => {});
-          }
-        }
-      } catch {
-        // Silent fail: don't disrupt rider if GPS drops
       } finally {
         isSyncingRef.current = false;
       }
     };
 
-    // Run once immediately on task assignment (if throttle permits)
-    broadcastLocation();
+    const fetchAndPushOnce = async (force = false) => {
+      if (cancelled) return;
+      try {
+        const { status } = await Location.getForegroundPermissionsAsync();
+        if (status !== 'granted') return;
 
-    // Run every 2 minutes
-    const intervalId = setInterval(broadcastLocation, SYNC_INTERVAL_MS);
-    return () => clearInterval(intervalId);
+        const position = await Promise.race([
+          Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
+        ]).then(async (pos) => {
+          if (pos) return pos;
+          return await Location.getLastKnownPositionAsync();
+        });
+
+        if (!position?.coords || cancelled) return;
+        await pushCoords(
+          { latitude: position.coords.latitude, longitude: position.coords.longitude },
+          force
+        );
+      } catch (err) {
+        console.warn('[riderLocationSync] GPS fetch failed:', err);
+      }
+    };
+
+    const startWatching = async () => {
+      try {
+        const { status } = await Location.getForegroundPermissionsAsync();
+        if (status !== 'granted' || cancelled) return;
+
+        // Immediate initial fix so customer stops seeing static Hub right away
+        void fetchAndPushOnce(true);
+
+        // Keep GPS warm and stream movement updates while foregrounded
+        const sub = await Location.watchPositionAsync(
+          {
+            accuracy: Platform.OS === 'web' ? Location.Accuracy.Balanced : Location.Accuracy.High,
+            timeInterval: MIN_THROTTLE_MS,
+            distanceInterval: MIN_DISTANCE_METERS,
+          },
+          (position) => {
+            if (!position?.coords || cancelled) return;
+            void pushCoords({
+              latitude: position.coords.latitude,
+              longitude: position.coords.longitude,
+            });
+          }
+        );
+        if (cancelled) {
+          sub.remove();
+        } else {
+          watchSub = sub;
+        }
+      } catch (err) {
+        console.warn('[riderLocationSync] watchPositionAsync unavailable, using poll fallback:', err);
+        void fetchAndPushOnce(true);
+      }
+    };
+
+    void startWatching();
+
+    // Backup poll in case watchPositionAsync stalls on certain Android ROMs
+    const intervalId = setInterval(() => {
+      if (Date.now() - lastSyncTimeRef.current >= FALLBACK_POLL_MS) {
+        void fetchAndPushOnce(false);
+      }
+    }, FALLBACK_POLL_MS);
+
+    // Push immediately when rider returns from Google Maps or unlocks phone
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void fetchAndPushOnce(true);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      watchSub?.remove();
+      clearInterval(intervalId);
+      appStateSub.remove();
+    };
   }, [user?.id, activeRole, activeTasksKey]);
 }
-
