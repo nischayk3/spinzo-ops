@@ -1400,4 +1400,223 @@ test('buildHindiVoicePrompt: generates exact Devanagari Hindi scripts with phone
   );
 });
 
+const {
+  isOrderUpdateGpsOrTimestampOnly,
+  classifyOpsProcessUpdate,
+  needsPickupRiderOrderSync,
+  needsDeliveryRiderOrderSync,
+  extractBearerToken,
+  isAuthorizedAdminOrSupervisor,
+  generateBundleLabels,
+} = require('./dispatch');
+
+test('isOrderUpdateGpsOrTimestampOnly: skips GPS/timestamp-only order writes, detects status/slot changes', () => {
+  const ts1 = { toMillis: () => 1000 };
+  const ts2 = { toMillis: () => 2000 };
+  const base = {
+    status: 'in_transit_to_store',
+    deliveryDate: '2026-12-05',
+    deliveryTime: '18:00 - 19:00',
+    riderLocation: { lat: 12.91, lng: 77.64 },
+    updatedAt: ts1,
+  };
+
+  // Pure GPS + updatedAt change -> true (early-exit with 0 reads)
+  assert.strictEqual(
+    isOrderUpdateGpsOrTimestampOnly(base, {
+      ...base,
+      riderLocation: { lat: 12.92, lng: 77.65 },
+      updatedAt: ts2,
+    }),
+    true
+  );
+
+  // Equal Timestamp objects on non-GPS field -> still true
+  assert.strictEqual(
+    isOrderUpdateGpsOrTimestampOnly(
+      { ...base, createdAt: { toMillis: () => 500 } },
+      { ...base, createdAt: { toMillis: () => 500 }, riderLocation: { lat: 12.93, lng: 77.66 } }
+    ),
+    true
+  );
+
+  // Status changed -> false
+  assert.strictEqual(
+    isOrderUpdateGpsOrTimestampOnly(base, { ...base, status: 'pickup_completed', updatedAt: ts2 }),
+    false
+  );
+
+  // Delivery slot changed -> false
+  assert.strictEqual(
+    isOrderUpdateGpsOrTimestampOnly(base, { ...base, deliveryDate: '2026-12-06', updatedAt: ts2 }),
+    false
+  );
+});
+
+test('classifyOpsProcessUpdate: fires on status/startedAt/completedAt transitions and NEVER loops on assignment/nudge/garment writes', () => {
+  // 1. Status transition tagging -> getting_washed (unassigned next stage)
+  const res1 = classifyOpsProcessUpdate(
+    { status: 'tagging', stages: { tagging: { assignee: 'h_abdul', startedAt: 100 } } },
+    { status: 'getting_washed', stages: { tagging: { assignee: 'h_abdul', startedAt: 100, completedAt: 200 }, getting_washed: { queuedAt: 200 } } }
+  );
+  assert.deepStrictEqual(res1, {
+    shouldAct: true,
+    assignStage: 'getting_washed',
+    previousAssignee: 'h_abdul',
+    shouldDrain: true,
+    reason: 'status_changed',
+  });
+
+  // 2. Status transition packaging -> done (drain only, no next stage to assign)
+  const res2 = classifyOpsProcessUpdate(
+    { status: 'packaging', stages: { packaging: { assignee: 'h_abdul', startedAt: 100 } } },
+    { status: 'done', stages: { packaging: { assignee: 'h_abdul', startedAt: 100, completedAt: 300 } } }
+  );
+  assert.deepStrictEqual(res2, {
+    shouldAct: true,
+    assignStage: null,
+    previousAssignee: 'h_abdul',
+    shouldDrain: true,
+    reason: 'status_changed',
+  });
+
+  // 3. Status transition where next stage is heldInQueue -> drain only, do NOT auto-assign held stage
+  const resHeld = classifyOpsProcessUpdate(
+    { status: 'getting_washed', stages: { getting_washed: { assignee: 'h1' } } },
+    { status: 'getting_dried', stages: { getting_dried: { heldInQueue: true } } }
+  );
+  assert.strictEqual(resHeld.shouldAct, true);
+  assert.strictEqual(resHeld.assignStage, null);
+  assert.strictEqual(resHeld.shouldDrain, true);
+
+  // 4. startedAt transition falsy -> truthy on same stage -> drain only
+  const resStart = classifyOpsProcessUpdate(
+    { status: 'getting_washed', stages: { getting_washed: { assignee: 'h1', acceptedAt: 100 } } },
+    { status: 'getting_washed', stages: { getting_washed: { assignee: 'h1', acceptedAt: 100, startedAt: 200 } } }
+  );
+  assert.deepStrictEqual(resStart, {
+    shouldAct: true,
+    assignStage: null,
+    previousAssignee: null,
+    shouldDrain: true,
+    reason: 'stage_started',
+  });
+
+  // 5. Strict loop guard: autoAssignStage write (sets assignee/assignedAt/machineName) -> shouldAct: false!
+  const resAutoAssign = classifyOpsProcessUpdate(
+    { status: 'getting_washed', stages: { getting_washed: { queuedAt: 100 } } },
+    { status: 'getting_washed', stages: { getting_washed: { queuedAt: 100, assignee: 'h1', assigneeName: 'Abdul', assignedAt: 200, machineName: 'Washer 1' } } }
+  );
+  assert.strictEqual(resAutoAssign.shouldAct, false);
+
+  // 6. Strict loop guard: nudge / chemical / garment scan / unassign clearing startedAt -> shouldAct: false!
+  const resNudge = classifyOpsProcessUpdate(
+    { status: 'getting_washed', stages: { getting_washed: { assignee: 'h1', startedAt: 100 } } },
+    { status: 'getting_washed', stages: { getting_washed: { assignee: 'h1', startedAt: 100, detergentAddedAt: 300, nudge: { detergent: { lastSentAt: 300 } } } } }
+  );
+  assert.strictEqual(resNudge.shouldAct, false);
+
+  const resUnassign = classifyOpsProcessUpdate(
+    { status: 'getting_washed', stages: { getting_washed: { assignee: 'h1', startedAt: 100 } } },
+    { status: 'getting_washed', stages: { getting_washed: { heldInQueue: true } } }
+  );
+  assert.strictEqual(resUnassign.shouldAct, false);
+});
+
+test('needsPickupRiderOrderSync & needsDeliveryRiderOrderSync: prevent duplicate order writes when already synced', () => {
+  const syncedPickupOrder = {
+    riderId: 'r1',
+    riderName: 'Ravi',
+    riderPhone: '+919999999999',
+    pickupRider: { id: 'r1', name: 'Ravi', phone: '+919999999999' },
+  };
+  assert.strictEqual(needsPickupRiderOrderSync(syncedPickupOrder, 'r1', 'Ravi', '+919999999999'), false);
+  assert.strictEqual(needsPickupRiderOrderSync(syncedPickupOrder, 'r2', 'Suresh', '+918888888888'), true);
+  assert.strictEqual(needsPickupRiderOrderSync({ riderId: 'r1' }, 'r1', 'Ravi', '+919999999999'), true);
+  assert.strictEqual(needsPickupRiderOrderSync(null, 'r1', 'Ravi', ''), true);
+
+  const syncedDeliveryOrder = {
+    deliveryRiderId: 'r2',
+    deliveryRiderName: 'Kiran',
+    deliveryRiderPhone: '+917777777777',
+    deliveryRider: { id: 'r2', name: 'Kiran', phone: '+917777777777' },
+  };
+  assert.strictEqual(needsDeliveryRiderOrderSync(syncedDeliveryOrder, 'r2', 'Kiran', '+917777777777'), false);
+  assert.strictEqual(needsDeliveryRiderOrderSync(syncedDeliveryOrder, 'r3', 'Amit', '+916666666666'), true);
+  assert.strictEqual(needsDeliveryRiderOrderSync({ deliveryRiderId: 'r2' }, 'r2', 'Kiran', '+917777777777'), true);
+});
+
+test('extractBearerToken & isAuthorizedAdminOrSupervisor: locks down healOpsTasks to admin/supervisor only', () => {
+  assert.strictEqual(extractBearerToken(undefined), null);
+  assert.strictEqual(extractBearerToken(''), null);
+  assert.strictEqual(extractBearerToken('Basic abc'), null);
+  assert.strictEqual(extractBearerToken('Bearer '), null);
+  assert.strictEqual(extractBearerToken('Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig'), 'eyJhbGciOiJSUzI1NiJ9.payload.sig');
+  assert.strictEqual(extractBearerToken('bearer my-token-123'), 'my-token-123');
+
+  // Unauthenticated / rider / helper -> forbidden
+  assert.strictEqual(isAuthorizedAdminOrSupervisor({ decodedToken: null }), false);
+  assert.strictEqual(
+    isAuthorizedAdminOrSupervisor({
+      decodedToken: { uid: 'r1', phone_number: '+919876543210' },
+      rosterPhones: { '+919876543210': 'rider' },
+      staffDocData: { role: 'rider' },
+    }),
+    false
+  );
+  assert.strictEqual(
+    isAuthorizedAdminOrSupervisor({
+      decodedToken: { uid: 'h1', phone_number: '+916900311761' },
+      rosterPhones: { '+916900311761': 'helper' },
+      staffDocData: { role: 'helper' },
+    }),
+    false
+  );
+
+  // Authorized via config/opsStaff supervisor
+  assert.strictEqual(
+    isAuthorizedAdminOrSupervisor({
+      decodedToken: { uid: 's1', phone_number: '+919000011111' },
+      rosterPhones: { '+919000011111': 'supervisor' },
+    }),
+    true
+  );
+
+  // Authorized via config/adminPhones array or map
+  assert.strictEqual(
+    isAuthorizedAdminOrSupervisor({
+      decodedToken: { uid: 'a1', phone_number: '+919000022222' },
+      adminPhonesDoc: { phones: ['9000022222'] },
+    }),
+    true
+  );
+  assert.strictEqual(
+    isAuthorizedAdminOrSupervisor({
+      decodedToken: { uid: 'a2', phone_number: '+919000033333' },
+      adminPhonesDoc: { '+919000033333': true },
+    }),
+    true
+  );
+
+  // Authorized via Auth custom claim
+  assert.strictEqual(
+    isAuthorizedAdminOrSupervisor({
+      decodedToken: { uid: 'a3', role: 'admin' },
+    }),
+    true
+  );
+});
+
+test('generateBundleLabels: builds canonical bundle QR labels and validates bounds', () => {
+  assert.deepStrictEqual(generateBundleLabels('ORD123', 3), [
+    { seq: 1, qr: 'SPNZ_BDL:ORD123:1' },
+    { seq: 2, qr: 'SPNZ_BDL:ORD123:2' },
+    { seq: 3, qr: 'SPNZ_BDL:ORD123:3' },
+  ]);
+  assert.deepStrictEqual(generateBundleLabels('ORD123', 0), []);
+  assert.deepStrictEqual(generateBundleLabels('ORD123', 501), []);
+  assert.deepStrictEqual(generateBundleLabels('', 2), []);
+});
+
+
 

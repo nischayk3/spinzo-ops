@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, Modal, ActivityIndicator, Alert, Platform, AppState } from 'react-native';
-import { BellRing, CheckCircle2, MapPin, Package, Hash, User, Layers, X, WashingMachine } from 'lucide-react-native';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { View, Text, TouchableOpacity, Modal, Alert, Platform, AppState } from 'react-native';
+import { BellRing, CheckCircle2, Package, Hash, User, Layers, X, WashingMachine } from 'lucide-react-native';
 import { useOpsStaffStore } from '../store/opsStaffStore';
 import { useOrderFeedStore } from '../store/orderFeedStore';
 import { useOpsProcessStore } from '../store/opsProcessStore';
@@ -8,25 +8,32 @@ import { useAuthStore } from '../store/authStore';
 import { getTopEligibleTask } from '../utils/helperEligibility';
 import { useStoreResourcesStore } from '../store/storeResourcesStore';
 import { useHelperRulesStore } from '../store/helperRulesStore';
-import { stopAlarm, startVoiceAlertLoop, speakHindi } from '../utils/alerts';
+import { stopAlarm, startVoiceAlertLoop, speakHindi, isAlertActive } from '../utils/alerts';
 import { buildHindiVoicePrompt, extractCleanTokenNumber } from '../utils/voiceScripts';
 import { stepLabel, currentStep, isMachineStep, isHelperDoingHandsOn } from '../utils/opsProcess';
 import { serviceSummary, orderTotal } from '../utils/orderFeed';
-import { doc, runTransaction } from '../config/firebase';
-import { db } from '../config/firebase';
 import { triggerAssignmentNotification, clearAssignmentNotifications } from '../utils/systemNotifications';
 import { SpinzoOverlay } from 'spinzo-overlay';
 
-export function HelperAssignmentModal() {
-  const { staffDoc, clearActiveHelperTask } = useOpsStaffStore();
-  const { processes, claim, acceptStep, isLoading: isProcessesLoading } = useOpsProcessStore();
-  const { orders, isLoading: isOrdersLoading } = useOrderFeedStore();
+interface HelperAssignmentModalProps {
+  suppressed?: boolean;
+}
+
+export function HelperAssignmentModal({ suppressed = false }: HelperAssignmentModalProps = {}) {
+  const staffDoc = useOpsStaffStore(s => s.staffDoc);
+  const clearActiveHelperTask = useOpsStaffStore(s => s.clearActiveHelperTask);
+  const processes = useOpsProcessStore(s => s.processes);
+  const claim = useOpsProcessStore(s => s.claim);
+  const acceptStep = useOpsProcessStore(s => s.acceptStep);
+  const isProcessesLoading = useOpsProcessStore(s => s.isLoading);
+  const orders = useOrderFeedStore(s => s.orders);
+  const orderById = useOrderFeedStore(s => s.orderById);
+  const isOrdersLoading = useOrderFeedStore(s => s.isLoading);
   const authRole = useAuthStore(s => s.activeRole);
   const resources = useStoreResourcesStore(s => s.resources);
   const helperRules = useHelperRulesStore(s => s.rules);
   const helperRulesLoaded = useHelperRulesStore(s => s.loaded);
   const subscribeHelperRules = useHelperRulesStore(s => s.subscribe);
-  const [acceptingId, setAcceptingId] = useState<string | null>(null);
   const [locallyAcceptedIds, setLocallyAcceptedIds] = useState<Set<string>>(new Set());
   const [localSnoozeMap, setLocalSnoozeMap] = useState<Record<string, number>>({});
   const [globalDismissUntil, setGlobalDismissUntil] = useState<number>(0);
@@ -48,21 +55,34 @@ export function HelperAssignmentModal() {
     staffDoc?.attendanceStatus === 'lunch' ||
     staffDoc?.attendanceStatus === 'short_break'
   );
-  const candidateTask =
-    staffDoc && helperRulesLoaded
-      ? getTopEligibleTask(
-          processes,
-          orders,
-          staffDoc.uid,
-          effectiveRole,
-          staffDoc.activeHelperTask || null,
-          resources,
-          staffDoc.onShift === true,
-          staffDoc.phone,
-          isOnBreak,
-          helperRules
-        )
-      : null;
+
+  const candidateTask = useMemo(() => {
+    if (!staffDoc || !helperRulesLoaded) return null;
+    return getTopEligibleTask(
+      processes,
+      orders,
+      staffDoc.uid,
+      effectiveRole,
+      staffDoc.activeHelperTask || null,
+      resources,
+      staffDoc.onShift === true,
+      staffDoc.phone,
+      isOnBreak,
+      helperRules
+    );
+  }, [
+    processes,
+    orders,
+    staffDoc?.uid,
+    staffDoc?.activeHelperTask,
+    staffDoc?.onShift,
+    staffDoc?.phone,
+    effectiveRole,
+    resources,
+    isOnBreak,
+    helperRules,
+    helperRulesLoaded,
+  ]);
 
   const candidateSnoozeKey = candidateTask
     ? `${candidateTask.steps[candidateTask.currentIndex] || candidateTask.status}:${candidateTask.id}`
@@ -73,11 +93,14 @@ export function HelperAssignmentModal() {
   const isSnoozed = isGloballyDismissed || isLocallyAccepted || (candidateSnoozeKey
     ? Boolean(localSnoozeMap[candidateSnoozeKey] && Date.now() < (localSnoozeMap[candidateSnoozeKey] + 5 * 60 * 1000))
     : false);
-  const activeTask = isSnoozed ? null : candidateTask;
+  const activeTask = (suppressed || isSnoozed) ? null : candidateTask;
 
-  const order = activeTask ? orders.find(o => o.id === activeTask.orderId) : undefined;
+  const order = activeTask ? (orderById?.[activeTask.orderId] || orders.find(o => o.id === activeTask.orderId)) : undefined;
   const curStep = activeTask ? (activeTask.steps[activeTask.currentIndex] || activeTask.status) : '';
-  const isHandsOn = staffDoc ? isHelperDoingHandsOn(processes, staffDoc.uid) : false;
+  const isHandsOn = useMemo(
+    () => (staffDoc ? isHelperDoingHandsOn(processes, staffDoc.uid) : false),
+    [processes, staffDoc?.uid]
+  );
   const isMachineMicroTask = activeTask ? isMachineStep(curStep) : false;
   const showAsBanner = isHandsOn && isMachineMicroTask;
   const rawToken = activeTask?.tokenNumber || order?.tokenNumber;
@@ -91,10 +114,21 @@ export function HelperAssignmentModal() {
       })
     : '';
 
-  const activeAlertKey = activeTask && !acceptingId ? `${activeTask.id}:${curStep}:${showAsBanner ? 'b' : 'm'}` : '';
+  const activeAlertKey = activeTask ? `${activeTask.id}:${curStep}:${showAsBanner ? 'b' : 'm'}` : '';
+
+  const silenceIfActive = () => {
+    if (!isAlertActive() && !wasAlertingRef.current) return;
+    stopAlarm();
+    clearAssignmentNotifications();
+    if (Platform.OS === 'android') {
+      try {
+        SpinzoOverlay.dismissOverlay();
+      } catch { /* non-fatal */ }
+    }
+  };
 
   useEffect(() => {
-    if (activeTask && !acceptingId) {
+    if (activeTask) {
       // Never re-fire audio/notification for the exact same task+step on background snapshot ticks,
       // except once if cleanToken hydrates slightly after initial mount.
       const isSameTask = lastAlertedKeyRef.current === activeAlertKey;
@@ -141,14 +175,18 @@ export function HelperAssignmentModal() {
       if (wasAlertingRef.current || hadActiveTaskRef.current) {
         wasAlertingRef.current = false;
         hadActiveTaskRef.current = false;
-        stopAlarm();
-        clearAssignmentNotifications();
-        if (Platform.OS === 'android') {
-          SpinzoOverlay.dismissOverlay();
+        if (!suppressed) {
+          stopAlarm();
+          clearAssignmentNotifications();
+          if (Platform.OS === 'android') {
+            try {
+              SpinzoOverlay.dismissOverlay();
+            } catch { /* non-fatal */ }
+          }
         }
       }
     }
-  }, [activeAlertKey, cleanToken]);
+  }, [activeAlertKey, cleanToken, suppressed]);
 
   useEffect(() => {
     return () => {
@@ -158,7 +196,9 @@ export function HelperAssignmentModal() {
         lastAlertedTokenRef.current = '';
         stopAlarm();
         if (Platform.OS === 'android') {
-          SpinzoOverlay.dismissOverlay();
+          try {
+            SpinzoOverlay.dismissOverlay();
+          } catch { /* non-fatal */ }
         }
       }
     };
@@ -171,7 +211,7 @@ export function HelperAssignmentModal() {
 
     const { orderId, step } = staffDoc.activeHelperTask;
     const p = processes.find(x => x.orderId === orderId);
-    const o = orders.find(x => x.id === orderId);
+    const o = orderById?.[orderId] || orders.find(x => x.id === orderId);
 
     const isCancelled = p?.status === 'cancelled' || o?.status === 'cancelled';
     const isZombie = !o;
@@ -186,18 +226,14 @@ export function HelperAssignmentModal() {
     if (isCancelled || isZombie || isStepFinished) {
       clearActiveHelperTask();
     }
-  }, [staffDoc?.activeHelperTask, processes, orders, isOrdersLoading, isProcessesLoading, clearActiveHelperTask]);
+  }, [staffDoc?.activeHelperTask, processes, orders, orderById, isOrdersLoading, isProcessesLoading, clearActiveHelperTask]);
 
   const handleDismiss = () => {
+    silenceIfActive();
     wasAlertingRef.current = false;
     hadActiveTaskRef.current = false;
     lastAlertedKeyRef.current = '';
     lastAlertedTokenRef.current = '';
-    stopAlarm();
-    clearAssignmentNotifications();
-    if (Platform.OS === 'android') {
-      SpinzoOverlay.dismissOverlay();
-    }
     // Give the helper 3 full minutes of uninterrupted quiet so the next queued order
     // doesn't immediately pop up 100ms later while they are finishing packaging/tagging.
     setGlobalDismissUntil(Date.now() + 3 * 60 * 1000);
@@ -207,9 +243,14 @@ export function HelperAssignmentModal() {
     }
   };
 
-  const handleAccept = async () => {
+  const handleAccept = () => {
     if (!activeTask || !staffDoc) return;
-    const acceptKey = `${curStep}:${activeTask.id}`;
+    const currentTask = activeTask;
+    const currentStepName = curStep;
+    const acceptKey = `${currentStepName}:${currentTask.id}`;
+
+    // 1. Immediately silence alerts & dismiss modal in 0ms (optimistic store patch runs synchronously inside claim/acceptStep)
+    silenceIfActive();
     wasAlertingRef.current = false;
     hadActiveTaskRef.current = false;
     lastAlertedKeyRef.current = '';
@@ -219,71 +260,41 @@ export function HelperAssignmentModal() {
       next.add(acceptKey);
       return next;
     });
-    setAcceptingId(activeTask.id);
-    stopAlarm();
-    clearAssignmentNotifications();
-    if (Platform.OS === 'android') {
-      SpinzoOverlay.dismissOverlay();
-    }
 
-    try {
-      const orderTargetId = activeTask.orderId || activeTask.id;
-      const targetUserId = activeTask.userId || order?.userId;
-      const targetVendorId = activeTask.vendorId || order?.vendorId;
-      const token = activeTask.tokenNumber || order?.tokenNumber || '';
+    // 2. Dispatch optimistic backend action (activeHelperTask is updated atomically server-side in claim/acceptStep)
+    const orderTargetId = currentTask.orderId || currentTask.id;
+    const targetUserId = currentTask.userId || order?.userId;
+    const targetVendorId = currentTask.vendorId || order?.vendorId;
+    const token = currentTask.tokenNumber || order?.tokenNumber || '';
 
-      if (curStep === 'tagging' && Object.keys(activeTask.stages || {}).length === 0) {
-        const res = await claim(orderTargetId, token, targetUserId, targetVendorId);
-        if (!res.ok) throw new Error(res.error || 'Failed to claim tagging task.');
+    const actionPromise =
+      currentStepName === 'tagging' && Object.keys(currentTask.stages || {}).length === 0
+        ? claim(orderTargetId, token, targetUserId, targetVendorId)
+        : acceptStep(orderTargetId, currentTask.id !== orderTargetId ? currentTask.id : undefined, targetUserId, targetVendorId);
 
-        const staffRef = doc(db, 'ops_staff', staffDoc.uid);
-        await runTransaction(db, async (tx) => {
-          tx.update(staffRef, {
-            activeHelperTask: {
-              orderId: orderTargetId,
-              step: 'tagging'
-            }
+    actionPromise
+      .then((res) => {
+        if (!res.ok) {
+          throw new Error(res.error || 'Failed to claim task.');
+        }
+      })
+      .catch((err: any) => {
+        console.warn("Failed to claim task:", err);
+        const errMsg = String(err?.message || '').toLowerCase();
+        const isAlreadyDone =
+          errMsg.includes('already_accepted') ||
+          errMsg.includes('already_claimed') ||
+          errMsg.includes('already accepted') ||
+          errMsg.includes('already claimed');
+        if (!isAlreadyDone) {
+          setLocallyAcceptedIds(prev => {
+            const next = new Set(prev);
+            next.delete(acceptKey);
+            return next;
           });
-        });
-        return;
-      }
-
-      const res = await acceptStep(orderTargetId, activeTask.id !== orderTargetId ? activeTask.id : undefined, targetUserId, targetVendorId);
-      if (!res.ok) throw new Error(res.error || 'Failed to claim task.');
-
-      // If helper is busy with hands-on work (e.g. tagging), DO NOT overwrite activeHelperTask!
-      // This protects their active hands-on progress while allowing 60s machine loading.
-      if (!isHandsOn) {
-        const staffRef = doc(db, 'ops_staff', staffDoc.uid);
-        await runTransaction(db, async (tx) => {
-          tx.update(staffRef, {
-            activeHelperTask: {
-              orderId: orderTargetId,
-              step: curStep
-            }
-          });
-        });
-      }
-
-    } catch (err: any) {
-      console.warn("Failed to claim task:", err);
-      const errMsg = String(err?.message || '').toLowerCase();
-      const isAlreadyDone =
-        errMsg.includes('already_accepted') ||
-        errMsg.includes('already_claimed') ||
-        errMsg.includes('already accepted') ||
-        errMsg.includes('already claimed');
-      if (!isAlreadyDone) {
-        setLocallyAcceptedIds(prev => {
-          const next = new Set(prev);
-          next.delete(acceptKey);
-          return next;
-        });
-        Alert.alert('Task Unavailable', err?.message || 'Someone else might have claimed it.');
-      }
-    } finally {
-      setAcceptingId(null);
-    }
+          Alert.alert('Task Unavailable', err?.message || 'Someone else might have claimed it.');
+        }
+      });
   };
 
   if (!activeTask) return null;
@@ -317,12 +328,8 @@ export function HelperAssignmentModal() {
           <TouchableOpacity onPress={handleDismiss} className="px-2.5 py-1.5 rounded-lg bg-gray-800">
             <Text className="text-gray-400 text-xs font-semibold">Later</Text>
           </TouchableOpacity>
-          <TouchableOpacity onPress={handleAccept} disabled={!!acceptingId} className="px-3.5 py-1.5 rounded-lg bg-primary">
-            {acceptingId ? (
-              <ActivityIndicator color="#fff" size="small" />
-            ) : (
-              <Text className="text-white text-xs font-bold">Start Now</Text>
-            )}
+          <TouchableOpacity onPress={handleAccept} className="px-3.5 py-1.5 rounded-lg bg-primary">
+            <Text className="text-white text-xs font-bold">Start Now</Text>
           </TouchableOpacity>
         </View>
       </View>
@@ -443,17 +450,10 @@ export function HelperAssignmentModal() {
 
             <TouchableOpacity
               onPress={handleAccept}
-              disabled={!!acceptingId}
               className="flex-2 h-12 bg-primary rounded-2xl items-center justify-center flex-row px-4"
             >
-              {acceptingId ? (
-                <ActivityIndicator color="#fff" size="small" />
-              ) : (
-                <>
-                  <CheckCircle2 color="white" size={18} className="mr-1.5" />
-                  <Text className="text-white text-sm font-black tracking-wide uppercase">Accept Task</Text>
-                </>
-              )}
+              <CheckCircle2 color="white" size={18} className="mr-1.5" />
+              <Text className="text-white text-sm font-black tracking-wide uppercase">Accept Task</Text>
             </TouchableOpacity>
           </View>
         </View>

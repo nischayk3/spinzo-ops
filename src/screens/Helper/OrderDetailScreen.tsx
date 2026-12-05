@@ -33,11 +33,13 @@ import { useStoreResourcesStore } from '../../store/storeResourcesStore';
 import { useHelperRulesStore } from '../../store/helperRulesStore';
 import { isHelperAllowedForStage } from '../../utils/helperEligibility';
 import { useResponsive } from '../../utils/useResponsive';
-import { stopAlarm } from '../../utils/alerts';
+import { stopAlarm, isAlertActive } from '../../utils/alerts';
 import { clearAssignmentNotifications } from '../../utils/systemNotifications';
 import { SpinzoOverlay } from 'spinzo-overlay';
+import { useShallow } from 'zustand/react/shallow';
 
 const silenceActiveAlerts = () => {
+  if (!isAlertActive()) return;
   stopAlarm();
   clearAssignmentNotifications();
   if (Platform.OS === 'android') {
@@ -130,22 +132,14 @@ function WasherCycleMonitor({
   const isSoftenerDue = elapsedSec >= 1260 && !softenerAddedAt;
   const isWashComplete = elapsedSec >= 2160;
 
-  const handleDetergent = async () => {
-    setAddingDetergent(true);
-    try {
-      await onAddDetergent();
-    } finally {
-      setAddingDetergent(false);
-    }
+  const handleDetergent = () => {
+    // Optimistic markChemicalAdded updates detergentAddedAt immediately (0ms!)
+    void onAddDetergent();
   };
 
-  const handleSoftener = async () => {
-    setAddingSoftener(true);
-    try {
-      await onAddSoftener();
-    } finally {
-      setAddingSoftener(false);
-    }
+  const handleSoftener = () => {
+    // Optimistic markChemicalAdded updates softenerAddedAt immediately (0ms!)
+    void onAddSoftener();
   };
 
   return (
@@ -361,9 +355,27 @@ export function OrderDetailScreen({ route, navigation }: Props) {
   const { orderId, processId: initialProcessId } = route.params;
   const user = useAuthStore(s => s.user);
   const activeRole = useAuthStore(s => s.activeRole);
-  const orders = useOrderFeedStore(s => s.orders);
-  const { processes, claim, startStep, completeStep, printLabels, scanGarment, tagAllGarments, unregisterGarment, submitTagging, cancelOrder, reschedulePickup, scheduleDelivery, markOutForDelivery, verifyDeliveryOTP } = useOpsProcessStore();
-  const { clearActiveHelperTask } = useOpsStaffStore();
+  const order = useOrderFeedStore(s => s.orderById?.[orderId]);
+  const orderProcesses = useOpsProcessStore(
+    useShallow(s => s.processes.filter(p => p.orderId === orderId))
+  );
+  const claim = useOpsProcessStore(s => s.claim);
+  const startStep = useOpsProcessStore(s => s.startStep);
+  const completeStep = useOpsProcessStore(s => s.completeStep);
+  const printLabels = useOpsProcessStore(s => s.printLabels);
+  const scanGarment = useOpsProcessStore(s => s.scanGarment);
+  const scanGarmentsBatch = useOpsProcessStore(s => s.scanGarmentsBatch);
+  const tagAllGarments = useOpsProcessStore(s => s.tagAllGarments);
+  const unregisterGarment = useOpsProcessStore(s => s.unregisterGarment);
+  const submitTagging = useOpsProcessStore(s => s.submitTagging);
+  const cancelOrder = useOpsProcessStore(s => s.cancelOrder);
+  const reschedulePickup = useOpsProcessStore(s => s.reschedulePickup);
+  const scheduleDelivery = useOpsProcessStore(s => s.scheduleDelivery);
+  const markOutForDelivery = useOpsProcessStore(s => s.markOutForDelivery);
+  const verifyDeliveryOTP = useOpsProcessStore(s => s.verifyDeliveryOTP);
+  const clearActiveHelperTask = useOpsStaffStore(s => s.clearActiveHelperTask);
+  const staffRole = useOpsStaffStore(s => s.staffDoc?.role);
+  const staffPhone = useOpsStaffStore(s => s.staffDoc?.phone);
   const resources = useStoreResourcesStore(s => s.resources);
   const helperRules = useHelperRulesStore(s => s.rules);
   const { isDesktop, modalContainerStyle } = useResponsive();
@@ -379,11 +391,6 @@ export function OrderDetailScreen({ route, navigation }: Props) {
   const [showQualityVerification, setShowQualityVerification] = useState(false);
 
   const [machineStartedLocal, setMachineStartedLocal] = useState(false);
-
-  const order = useMemo(() => orders.find(o => o.id === orderId), [orders, orderId]);
-  
-  // Get all processes for this order
-  const orderProcesses = useMemo(() => processes.filter(p => p.orderId === orderId), [processes, orderId]);
   
   // Track selected process ID
   const [selectedProcessId, setSelectedProcessId] = useState<string | null>(null);
@@ -400,8 +407,22 @@ export function OrderDetailScreen({ route, navigation }: Props) {
 
   const cur = process ? currentStep(process) : null;
   const curStage = cur ? stage(process!, cur) : undefined;
-  const staffDoc = useOpsStaffStore(s => s.staffDoc);
-  const isSupervisor = activeRole === 'supervisor' || activeRole === 'admin' || staffDoc?.role === 'supervisor' || staffDoc?.role === 'admin';
+  const isSupervisor = activeRole === 'supervisor' || activeRole === 'admin' || staffRole === 'supervisor' || staffRole === 'admin';
+
+  // Granular machine-capacity subscription: only returns primitive counts/orderIds for the current machine step
+  const machineCapacityState = useOpsProcessStore(
+    useShallow(s => {
+      if (!cur || (cur !== 'getting_washed' && cur !== 'getting_dried' && cur !== 'getting_ironed')) {
+        return { runningOtherCount: 0, runningOrderIds: '' };
+      }
+      const running = s.processes
+        .filter(p => currentStep(p) === cur && !!p.stages?.[cur]?.startedAt && !p.stages?.[cur]?.completedAt)
+        .sort((a, b) => (toEpochMs(a.stages?.[cur]?.startedAt) ?? 0) - (toEpochMs(b.stages?.[cur]?.startedAt) ?? 0));
+      const runningOtherCount = running.filter(p => p.orderId !== orderId).length;
+      const runningOrderIds = running.map(p => p.orderId).join(',');
+      return { runningOtherCount, runningOrderIds };
+    })
+  );
 
   const roster = useStaffRosterStore(s => s.roster);
   const assignedRider = order?.riderId ? roster.riders.find(r => r.uid === order.riderId) : null;
@@ -467,8 +488,8 @@ export function OrderDetailScreen({ route, navigation }: Props) {
     });
   }, [registeredKey]);
 
-  const effectiveRegisteredSeqs = useMemo(() => Array.from(new Set([...registeredSeqs, ...optimisticSeqs])), [registeredKey, optimisticSeqs]);
-  const effectiveCount = effectiveRegisteredSeqs.length;
+  const effectiveRegisteredSeqsSet = useMemo(() => new Set([...registeredSeqs, ...optimisticSeqs]), [registeredKey, optimisticSeqs]);
+  const effectiveCount = effectiveRegisteredSeqsSet.size;
   const registeredCount = effectiveCount;
 
   const customerInitials = useMemo(() => {
@@ -670,11 +691,28 @@ export function OrderDetailScreen({ route, navigation }: Props) {
 
   const handleClaim = () => {
     silenceActiveAlerts();
-    return runAction(() => claim(orderId, order?.tokenNumber || '', order?.userId, order?.vendorId));
+    setActionError(null);
+    // Optimistic 0ms patch runs synchronously in opsProcessStore.claim — don't block UI
+    claim(orderId, order?.tokenNumber || '', order?.userId, order?.vendorId).then(res => {
+      if (!res.ok && res.error !== 'already_claimed') {
+        setActionError(friendlyActionError(res.error));
+      }
+    }).catch(() => {
+      setActionError('Connection error. Please try again.');
+    });
   };
   const handleStart = () => {
     silenceActiveAlerts();
-    return runAction(() => startStep(orderId, process?.id), () => clearActiveHelperTask());
+    setActionError(null);
+    clearActiveHelperTask();
+    // Optimistic 0ms patch runs synchronously in opsProcessStore.startStep — don't block UI
+    startStep(orderId, process?.id).then(res => {
+      if (!res.ok && res.error !== 'already_started') {
+        setActionError(friendlyActionError(res.error));
+      }
+    }).catch(() => {
+      setActionError('Connection error. Please try again.');
+    });
   };
   const handleComplete = () => {
     // Quality and Packaging verification required for packaging step
@@ -683,9 +721,17 @@ export function OrderDetailScreen({ route, navigation }: Props) {
       setShowPackagingVerification(true);
       return;
     }
-    runAction(() => completeStep(orderId, process?.id), () => {
-      clearActiveHelperTask();
-      navigation.goBack();
+    setActionError(null);
+    clearActiveHelperTask();
+    // Optimistic 0ms patch runs synchronously in opsProcessStore.completeStep — navigate back immediately
+    const promise = completeStep(orderId, process?.id);
+    navigation.goBack();
+    promise.then(res => {
+      if (!res.ok && res.error !== 'already_completed' && res.error !== 'invalid_state') {
+        Alert.alert('Update Failed', friendlyActionError(res.error));
+      }
+    }).catch(() => {
+      Alert.alert('Connection Error', 'Failed to sync completion. Please check the floor board.');
     });
   };
 
@@ -783,9 +829,12 @@ export function OrderDetailScreen({ route, navigation }: Props) {
     try {
       const res = await tagAllGarments(orderId, process?.id);
       if (!res.ok) {
-        const missing = all.filter((s: number) => !registeredSeqs.includes(s));
-        for (const seq of missing) {
-          await scanGarment(orderId, `SPNZ:${orderId}:${seq}`, process?.id);
+        const regSet = new Set(registeredSeqs);
+        const missingQrs = all
+          .filter((s: number) => !regSet.has(s))
+          .map((seq: number) => `SPNZ:${orderId}:${seq}`);
+        if (missingQrs.length > 0) {
+          await scanGarmentsBatch(process?.id || orderId, missingQrs);
         }
       }
     } catch (e) {
@@ -794,7 +843,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
   };
 
   const handleToggleGarment = async (seq: number) => {
-    if (effectiveRegisteredSeqs.includes(seq)) {
+    if (effectiveRegisteredSeqsSet.has(seq)) {
       optimisticSeqsRef.current = optimisticSeqsRef.current.filter((s: number) => s !== seq);
       setOptimisticSeqs(optimisticSeqsRef.current);
       await unregisterGarment(orderId, seq, process?.id);
@@ -808,9 +857,16 @@ export function OrderDetailScreen({ route, navigation }: Props) {
 
   const handleSubmitTagging = () => {
     silenceActiveAlerts();
-    return runAction(() => submitTagging(orderId, process?.id), () => {
-      clearActiveHelperTask();
-      navigation.goBack();
+    setActionError(null);
+    clearActiveHelperTask();
+    const promise = submitTagging(orderId, process?.id);
+    navigation.goBack();
+    promise.then(res => {
+      if (!res.ok && res.error !== 'already_submitted') {
+        Alert.alert('Tagging Failed', friendlyActionError(res.error));
+      }
+    }).catch(() => {
+      Alert.alert('Connection Error', 'Failed to submit tagging. Please check the floor board.');
     });
   };
 
@@ -992,11 +1048,8 @@ export function OrderDetailScreen({ route, navigation }: Props) {
     const isWash = cur === 'getting_washed';
     const isDry = cur === 'getting_dried';
     const maxCapacity = isWash ? resources.washers : isDry ? resources.dryers : resources.ironingStations;
-    const running = processes.filter(
-      p => currentStep(p) === cur && !!p.stages?.[cur]?.startedAt && !p.stages?.[cur]?.completedAt && p.orderId !== orderId
-    ).length;
-    return running >= maxCapacity;
-  }, [cur, processes, resources, orderId]);
+    return machineCapacityState.runningOtherCount >= maxCapacity;
+  }, [cur, machineCapacityState.runningOtherCount, resources.washers, resources.dryers, resources.ironingStations]);
 
   const machineBadge = useMemo(() => {
     if (curStage?.machineName) return curStage.machineName;
@@ -1006,29 +1059,23 @@ export function OrderDetailScreen({ route, navigation }: Props) {
       ? (resources.washerNames || ['Washer 1', 'Washer 2'])
       : (resources.dryerNames || ['Dryer 1', 'Dryer 2']);
 
-    const runningForStep = processes
-      .filter(p => currentStep(p) === cur && !!p.stages?.[cur]?.startedAt && !p.stages?.[cur]?.completedAt)
-      .sort((a, b) => {
-        const aStart = a.stages?.[cur]?.startedAt;
-        const bStart = b.stages?.[cur]?.startedAt;
-        const aMs = typeof (aStart as any)?.toMillis === 'function' ? (aStart as any).toMillis() : new Date((aStart as any) || 0).getTime();
-        const bMs = typeof (bStart as any)?.toMillis === 'function' ? (bStart as any).toMillis() : new Date((bStart as any) || 0).getTime();
-        return aMs - bMs;
-      });
+    const runningIds = machineCapacityState.runningOrderIds
+      ? machineCapacityState.runningOrderIds.split(',')
+      : [];
 
     if (started) {
-      const idx = runningForStep.findIndex(p => p.orderId === orderId);
+      const idx = runningIds.indexOf(orderId);
       const assignedName = names[idx >= 0 ? idx : 0] || (isWash ? 'Washer' : 'Dryer');
       return assignedName;
     } else {
-      const freeIdx = runningForStep.length;
+      const freeIdx = runningIds.length;
       if (freeIdx >= names.length) {
         return 'All in Use';
       }
       const nextMachine = names[freeIdx] || names[0];
       return nextMachine;
     }
-  }, [cur, started, processes, orderId, resources]);
+  }, [cur, curStage?.machineName, started, machineCapacityState.runningOrderIds, orderId, resources.washerNames, resources.dryerNames]);
 
   const statusLabel = !process
     ? order?.status === 'pickup_completed' ? 'Ready to tag' : (order?.status?.replace('_', ' ') || 'Pending')
@@ -1146,7 +1193,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
         <View className="flex-row flex-wrap gap-2 mb-6">
           {Array.from({ length: garments?.count || 0 }).map((_, i) => {
             const seq = i + 1;
-            const isScanned = effectiveRegisteredSeqs.includes(seq);
+            const isScanned = effectiveRegisteredSeqsSet.has(seq);
             return (
               <TouchableOpacity 
                 key={seq} 
@@ -1175,7 +1222,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
     if (!process && order?.status === 'pickup_completed') {
       const canSelfClaimTagging =
         isSupervisor ||
-        isHelperAllowedForStage(staffDoc?.phone || user?.phone, 'tagging', helperRules);
+        isHelperAllowedForStage(staffPhone || user?.phone, 'tagging', helperRules);
       return (
         <View className="bg-white rounded-xl p-5 mb-4 shadow-sm border border-gray-100">
           <View className="flex-row items-center justify-between mb-3">
@@ -1281,7 +1328,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
       const allowedByRules =
         isSupervisor ||
         isAssignedToMe ||
-        isHelperAllowedForStage(staffDoc?.phone || user?.phone, cur, helperRules);
+        isHelperAllowedForStage(staffPhone || user?.phone, cur, helperRules);
       if (
         !isSupervisor &&
         (!allowedByRules || (activeRole && !canStartStage(activeRole as any, cur)))
@@ -1311,7 +1358,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
       const allowedByRules =
         isSupervisor ||
         isAssignedToMe ||
-        isHelperAllowedForStage(staffDoc?.phone || user?.phone, cur, helperRules);
+        isHelperAllowedForStage(staffPhone || user?.phone, cur, helperRules);
       if (
         !isSupervisor &&
         (!allowedByRules || (activeRole && !canStartStage(activeRole as any, cur)))
@@ -1335,20 +1382,20 @@ export function OrderDetailScreen({ route, navigation }: Props) {
           <PackagingVerification
             orderId={orderId}
             totalGarments={garments?.count || 0}
-            onPrint={async (bundles: number) => {
-              const res = await useOpsProcessStore.getState().printBundleLabels(orderId, bundles, process?.id);
-              if (res.ok) {
-                // Physical bundle print popup disabled per user request
-                return true;
-              }
-              return false;
-            }}
-            onComplete={async (payload: any) => {
+            onComplete={(payload) => {
               silenceActiveAlerts();
               setShowPackagingVerification(false);
-              const res = await useOpsProcessStore.getState().completePackaging(orderId, payload, process?.id);
-              if (res.ok) navigation.goBack();
-              else setActionError(friendlyActionError(res.error));
+              clearActiveHelperTask();
+              // Single callable with bundles folded into completePackaging (optimistic 0ms overlay)
+              const promise = useOpsProcessStore.getState().completePackaging(orderId, payload, process?.id, payload.bundles);
+              navigation.goBack();
+              promise.then(res => {
+                if (!res.ok && res.error !== 'already_completed') {
+                  Alert.alert('Packaging Failed', friendlyActionError(res.error));
+                }
+              }).catch(() => {
+                Alert.alert('Connection Error', 'Failed to complete packaging. Please check the floor board.');
+              });
             }}
           />
         );
@@ -2873,97 +2920,111 @@ export function OrderDetailScreen({ route, navigation }: Props) {
       </ScrollView>
 
       {/* Full-screen Photo Preview Modal */}
-      <Modal
-        visible={!!previewImage}
-        transparent={true}
-        animationType="fade"
-        onRequestClose={() => setPreviewImage(null)}
-      >
-        <View className="flex-1 bg-black/90 justify-center items-center p-4">
-          <TouchableOpacity
-            onPress={() => setPreviewImage(null)}
-            className="absolute top-12 right-6 w-11 h-11 rounded-full bg-white/20 items-center justify-center z-50 border border-white/20"
-          >
-            <X size={22} color="#fff" />
-          </TouchableOpacity>
-          {previewImage && (
+      {!!previewImage && (
+        <Modal
+          visible={true}
+          transparent={true}
+          animationType="fade"
+          onRequestClose={() => setPreviewImage(null)}
+        >
+          <View className="flex-1 bg-black/90 justify-center items-center p-4">
+            <TouchableOpacity
+              onPress={() => setPreviewImage(null)}
+              className="absolute top-12 right-6 w-11 h-11 rounded-full bg-white/20 items-center justify-center z-50 border border-white/20"
+            >
+              <X size={22} color="#fff" />
+            </TouchableOpacity>
             <Image
               source={{ uri: previewImage }}
               className="w-full h-4/5 rounded-2xl"
               resizeMode="contain"
             />
-          )}
-        </View>
-      </Modal>
+          </View>
+        </Modal>
+      )}
 
-      <QRScanner 
-        visible={scannerVisible} 
-        onClose={() => setScannerVisible(false)} 
-        onScan={handleScan}
-        actionType="Garment Label"
-        continuous={true}
-        progressText={`${effectiveCount} / ${garments?.count || 0} Garments Scanned`}
-        currentCount={effectiveCount}
-        totalCount={garments?.count || 0}
-        onManualScanNext={() => handleScan('DUMMY')}
-        onBypassAll={handleTagAll}
-      />
+      {scannerVisible && (
+        <QRScanner 
+          visible={scannerVisible} 
+          onClose={() => setScannerVisible(false)} 
+          onScan={handleScan}
+          actionType="Garment Label"
+          continuous={true}
+          progressText={`${effectiveCount} / ${garments?.count || 0} Garments Scanned`}
+          currentCount={effectiveCount}
+          totalCount={garments?.count || 0}
+          onManualScanNext={() => handleScan('DUMMY')}
+          onBypassAll={handleTagAll}
+        />
+      )}
       
       {order && (
         <>
-          <CancelOrderModal 
-            visible={showCancelModal}
-            onClose={() => setShowCancelModal(false)}
-            onConfirm={handleCancelOrder}
-            orderId={orderId}
-          />
-          <RescheduleModal
-            visible={showRescheduleModal}
-            onClose={() => setShowRescheduleModal(false)}
-            onConfirm={handleReschedule}
-            title={order.status === 'ready' ? 'Schedule Delivery' : 'Reschedule Pickup'}
-          />
-          <AssignRiderModal
-            visible={showAssignRiderModal}
-            onClose={() => setShowAssignRiderModal(false)}
-            orderId={orderId}
-            isDelivery={order?.status === 'ready' || order?.status === 'out_for_delivery'}
-            onAssign={async (riderId) => {
-              const isDelivery = order?.status === 'ready' || order?.status === 'out_for_delivery';
-              const res = await useOpsProcessStore.getState().assignTaskToRider(orderId, order?.userId || '', riderId, isDelivery);
-              if (!res.ok) setActionError(friendlyActionError(res.error));
-            }}
-          />
-          <ReturnDeliveryModal
-            visible={showReturnDeliveryModal}
-            onClose={() => setShowReturnDeliveryModal(false)}
-            orderId={orderId}
-            customerName={order?.customerName || ''}
-            currentSlot={order?.deliveryDate && order?.deliveryTime ? `${order.deliveryDate} • ${order.deliveryTime}` : undefined}
-            onConfirm={handleConfirmReturnDelivery}
-            onSwitchToReassign={() => {
-              setShowReturnDeliveryModal(false);
-              setShowAssignRiderModal(true);
-            }}
-          />
-          <EmergencyOverrideModal
-            visible={showEmergencyOverrideModal}
-            onClose={() => setShowEmergencyOverrideModal(false)}
-            onConfirm={handleConfirmEmergencyOverride}
-            orderId={orderId}
-            stageName={cur ? stepLabel(cur) : 'Current Stage'}
-            machineName={curStage?.machineName}
-            cycleLockMinLeft={cycleLockMinLeft}
-          />
-          <ResetMachineCycleModal
-            visible={showResetMachineModal}
-            onClose={() => setShowResetMachineModal(false)}
-            onConfirm={handleConfirmResetMachine}
-            orderId={orderId}
-            stageName={cur ? stepLabel(cur) : 'Current Stage'}
-            machineName={curStage?.machineName}
-          />
-          {order && (
+          {showCancelModal && (
+            <CancelOrderModal 
+              visible={showCancelModal}
+              onClose={() => setShowCancelModal(false)}
+              onConfirm={handleCancelOrder}
+              orderId={orderId}
+            />
+          )}
+          {showRescheduleModal && (
+            <RescheduleModal
+              visible={showRescheduleModal}
+              onClose={() => setShowRescheduleModal(false)}
+              onConfirm={handleReschedule}
+              title={order.status === 'ready' ? 'Schedule Delivery' : 'Reschedule Pickup'}
+            />
+          )}
+          {showAssignRiderModal && (
+            <AssignRiderModal
+              visible={showAssignRiderModal}
+              onClose={() => setShowAssignRiderModal(false)}
+              orderId={orderId}
+              isDelivery={order?.status === 'ready' || order?.status === 'out_for_delivery'}
+              onAssign={async (riderId) => {
+                const isDelivery = order?.status === 'ready' || order?.status === 'out_for_delivery';
+                const res = await useOpsProcessStore.getState().assignTaskToRider(orderId, order?.userId || '', riderId, isDelivery);
+                if (!res.ok) setActionError(friendlyActionError(res.error));
+              }}
+            />
+          )}
+          {showReturnDeliveryModal && (
+            <ReturnDeliveryModal
+              visible={showReturnDeliveryModal}
+              onClose={() => setShowReturnDeliveryModal(false)}
+              orderId={orderId}
+              customerName={order?.customerName || ''}
+              currentSlot={order?.deliveryDate && order?.deliveryTime ? `${order.deliveryDate} • ${order.deliveryTime}` : undefined}
+              onConfirm={handleConfirmReturnDelivery}
+              onSwitchToReassign={() => {
+                setShowReturnDeliveryModal(false);
+                setShowAssignRiderModal(true);
+              }}
+            />
+          )}
+          {showEmergencyOverrideModal && (
+            <EmergencyOverrideModal
+              visible={showEmergencyOverrideModal}
+              onClose={() => setShowEmergencyOverrideModal(false)}
+              onConfirm={handleConfirmEmergencyOverride}
+              orderId={orderId}
+              stageName={cur ? stepLabel(cur) : 'Current Stage'}
+              machineName={curStage?.machineName}
+              cycleLockMinLeft={cycleLockMinLeft}
+            />
+          )}
+          {showResetMachineModal && (
+            <ResetMachineCycleModal
+              visible={showResetMachineModal}
+              onClose={() => setShowResetMachineModal(false)}
+              onConfirm={handleConfirmResetMachine}
+              orderId={orderId}
+              stageName={cur ? stepLabel(cur) : 'Current Stage'}
+              machineName={curStage?.machineName}
+            />
+          )}
+          {showAssignHelperModal && (
             <AssignHelperModal
               visible={showAssignHelperModal}
               onClose={() => setShowAssignHelperModal(false)}
@@ -2989,14 +3050,14 @@ export function OrderDetailScreen({ route, navigation }: Props) {
               }}
             />
           )}
-          {order && (
+          {showEditModal && (
             <EditOrderModal
               visible={showEditModal}
               onClose={() => setShowEditModal(false)}
               order={order}
             />
           )}
-          {process && (
+          {showDamageModal && process && (
             <DamageReportModal
               visible={showDamageModal}
               processId={process.id}

@@ -26,6 +26,7 @@ export { buildRiderSlotDisplay, formatRiderDateLabel };
 import { buildDirectionsDestination, SPINZO_STORE_ADDRESS, SPINZO_STORE_LOCATION } from '../../utils/storeGeo';
 
 export interface RiderTaskCardProps {
+  taskId?: string;
   type: 'pickup' | 'delivery';
   orderNumber: string;
   customerName?: string | null;
@@ -76,14 +77,14 @@ export interface RiderTaskCardProps {
   locality?: string;
   loadUnits?: number;
   showStatusPill?: boolean;
-  onPrimary?: () => void;
+  onPrimary?: (taskId?: string) => void;
   primaryLabel?: string;
-  onEdit?: () => void;
+  onEdit?: (taskId?: string) => void;
   isUrgent?: boolean;
   isExpress?: boolean;
   pickupNote?: string;
-  onToggleUrgent?: () => void;
-  onEditPickupNote?: () => void;
+  onToggleUrgent?: (taskId?: string) => void;
+  onEditPickupNote?: (taskId?: string) => void;
   isOverdue?: boolean;
   unpaidAmount?: number;
 }
@@ -139,14 +140,14 @@ function RiderTaskCardInner(p: RiderTaskCardProps) {
 
   return (
     <View
-      className={`bg-white rounded-2xl mb-3.5 border overflow-hidden shadow-sm ${
+      className={`bg-white rounded-2xl mb-3.5 overflow-hidden ${
         p.isExpress
-          ? 'border-2 border-orange-500 shadow-md shadow-orange-500/20'
+          ? 'border-2 border-orange-500'
           : isCurrentActive
-          ? 'border-2 border-purple-600 shadow-md shadow-purple-600/20'
+          ? 'border-2 border-purple-600'
           : isInTransit
-          ? 'border border-emerald-400 shadow-sm shadow-emerald-500/15'
-          : 'border border-slate-200/90 shadow-sm shadow-slate-300/40'
+          ? 'border border-emerald-400'
+          : 'border border-slate-200/90'
       }`}
     >
       {/* Express 6–8h Urgent Priority Top Banner */}
@@ -196,7 +197,7 @@ function RiderTaskCardInner(p: RiderTaskCardProps) {
         <View className="flex-row items-center flex-1 mr-2">
           {/* Avatar with Customer Initial or Store Icon */}
           <View
-            className={`w-9 h-9 rounded-xl items-center justify-center mr-2.5 shadow-xs ${
+            className={`w-9 h-9 rounded-xl items-center justify-center mr-2.5 ${
               isInTransit
                 ? 'bg-emerald-600'
                 : isPickup
@@ -293,7 +294,7 @@ function RiderTaskCardInner(p: RiderTaskCardProps) {
             <Pressable
               onPress={() => Linking.openURL(`tel:${p.customerPhone}`)}
               accessibilityLabel={`Call ${p.customerName || p.customerPhone}`}
-              className="w-9 h-9 rounded-xl bg-emerald-500 active:bg-emerald-600 items-center justify-center shadow-xs"
+              className="w-9 h-9 rounded-xl bg-emerald-500 active:bg-emerald-600 items-center justify-center"
               hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
             >
               <Phone size={15} color="#FFFFFF" />
@@ -352,7 +353,7 @@ function RiderTaskCardInner(p: RiderTaskCardProps) {
 
             {p.onToggleUrgent && !p.isExpress && (
               <Pressable
-                onPress={p.onToggleUrgent}
+                onPress={() => p.onToggleUrgent?.(p.taskId)}
                 className={`flex-row items-center px-2 py-0.5 rounded-md border active:opacity-80 ${
                   p.isUrgent
                     ? 'bg-red-50 border-red-300'
@@ -371,7 +372,7 @@ function RiderTaskCardInner(p: RiderTaskCardProps) {
 
             {p.onEditPickupNote && (
               <Pressable
-                onPress={p.onEditPickupNote}
+                onPress={() => p.onEditPickupNote?.(p.taskId)}
                 className={`flex-row items-center px-2 py-0.5 rounded-md border active:opacity-80 ${
                   p.pickupNote
                     ? 'bg-amber-100 border-amber-300'
@@ -393,7 +394,7 @@ function RiderTaskCardInner(p: RiderTaskCardProps) {
         {/* Pickup Note Card (Amber callout with tap-to-edit) */}
         {p.pickupNote ? (
           <Pressable
-            onPress={p.onEditPickupNote}
+            onPress={() => p.onEditPickupNote?.(p.taskId)}
             hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
             className="bg-amber-50 border border-amber-300 px-2.5 py-2 rounded-xl mb-2.5 active:bg-amber-100"
           >
@@ -624,7 +625,7 @@ function RiderTaskCardInner(p: RiderTaskCardProps) {
         <View className="flex-row gap-2">
           {p.onEdit ? (
             <Pressable
-              onPress={p.onEdit}
+              onPress={() => p.onEdit?.(p.taskId)}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               className="bg-amber-50 active:bg-amber-100 border border-amber-300 rounded-xl h-12 px-3.5 items-center justify-center active:opacity-80"
             >
@@ -633,14 +634,14 @@ function RiderTaskCardInner(p: RiderTaskCardProps) {
           ) : null}
           {p.onPrimary && p.primaryLabel ? (
             <Pressable
-              onPress={p.onPrimary}
+              onPress={() => p.onPrimary?.(p.taskId)}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              className={`flex-1 h-12 items-center justify-center rounded-xl shadow-sm active:opacity-80 ${
+              className={`flex-1 h-12 items-center justify-center rounded-xl active:opacity-80 ${
                 isInTransit
-                  ? 'bg-emerald-600 active:bg-emerald-700 shadow-emerald-600/30'
+                  ? 'bg-emerald-600 active:bg-emerald-700'
                   : isPickup
-                  ? 'bg-purple-600 active:bg-purple-700 shadow-purple-600/30'
-                  : 'bg-blue-600 active:bg-blue-700 shadow-blue-600/30'
+                  ? 'bg-purple-600 active:bg-purple-700'
+                  : 'bg-blue-600 active:bg-blue-700'
               }`}
             >
               <Text className="text-white font-black text-xs uppercase tracking-wider">

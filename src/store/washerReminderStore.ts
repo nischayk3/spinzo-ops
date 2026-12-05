@@ -28,10 +28,23 @@ export const useWasherReminderStore = create<WasherReminderState>((set, get) => 
     if (snoozed && Date.now() < snoozed) {
       return; // suppressed while snoozed
     }
+    const current = get().activeReminder;
+    if (
+      current &&
+      current.orderId === reminder.orderId &&
+      current.processId === reminder.processId &&
+      current.milestone === reminder.milestone &&
+      current.elapsedMinutes === reminder.elapsedMinutes
+    ) {
+      return; // equality guard prevents redundant 5s re-renders
+    }
     set({ activeReminder: reminder });
   },
 
-  dismissReminder: () => set({ activeReminder: null }),
+  dismissReminder: () => {
+    if (get().activeReminder === null) return;
+    set({ activeReminder: null });
+  },
 
   snoozeReminder: (minutes = 2) => {
     const current = get().activeReminder;

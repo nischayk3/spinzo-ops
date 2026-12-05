@@ -36,15 +36,26 @@ export function SupervisorRiderRouteModal({
     }
 
     setLoading(true);
-    const qTasks = query(collection(db, 'ops_tasks'), where('assignee', '==', rider.uid));
-    const qDel = query(collection(db, 'ops_delivery_tasks'), where('assignee', '==', rider.uid));
+    const qTasks = query(
+      collection(db, 'ops_tasks'),
+      where('assignee', '==', rider.uid),
+      where('status', 'in', ['pending', 'assigned', 'accepted', 'in_transit_to_store'])
+    );
+    const qDel = query(
+      collection(db, 'ops_delivery_tasks'),
+      where('assignee', '==', rider.uid),
+      where('status', 'in', ['pending', 'assigned', 'out_for_delivery'])
+    );
 
     const unsubTasks = onSnapshot(qTasks, snap => {
       const list: OpsTask[] = [];
       snap.forEach(d => list.push(parseOpsTask(d.id, d.data())));
       setTasks(list);
       setLoading(false);
-    }, () => setLoading(false));
+    }, (err) => {
+      console.warn('[SupervisorRiderRouteModal] pickup tasks listener error:', err);
+      setLoading(false);
+    });
 
     const unsubDel = onSnapshot(qDel, snap => {
       const list: DeliveryTask[] = [];
@@ -75,6 +86,8 @@ export function SupervisorRiderRouteModal({
         });
       });
       setDeliveries(list);
+    }, (err) => {
+      console.warn('[SupervisorRiderRouteModal] delivery tasks listener error:', err);
     });
 
     return () => {

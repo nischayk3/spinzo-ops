@@ -1,16 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { View, Text, TouchableOpacity, Modal, ActivityIndicator, FlatList } from 'react-native';
 import { X, UserPlus, CheckCircle2 } from 'lucide-react-native';
-import { db } from '../../config/firebase';
-import { collection, query, where, getDocs } from '../../config/firebase';
-
-interface StaffDoc {
-  uid: string;
-  name?: string;
-  phone: string;
-  role: string;
-  onShift?: boolean;
-}
+import { useStaffRosterStore } from '../../store/staffRosterStore';
 
 interface AssignRiderModalProps {
   visible: boolean;
@@ -21,39 +12,19 @@ interface AssignRiderModalProps {
 }
 
 export function AssignRiderModal({ visible, onClose, onAssign, orderId, isDelivery }: AssignRiderModalProps) {
-  const [riders, setRiders] = useState<StaffDoc[]>([]);
-  const [loadingRiders, setLoadingRiders] = useState(false);
+  const riders = useStaffRosterStore(s => s.roster.riders);
+  const loadingRiders = useStaffRosterStore(s => s.isLoading);
+  const initRoster = useStaffRosterStore(s => s.initialize);
   const [busy, setBusy] = useState(false);
   const [selectedRider, setSelectedRider] = useState<string | null>(null);
 
   useEffect(() => {
     if (visible) {
-      loadRiders();
+      initRoster();
     } else {
       setSelectedRider(null);
     }
-  }, [visible]);
-
-  const loadRiders = async () => {
-    setLoadingRiders(true);
-    try {
-      const q = query(
-        collection(db, 'ops_staff'),
-        where('role', '==', 'rider'),
-        where('onShift', '==', true)
-      );
-      const snap = await getDocs(q);
-      const fetchedRiders: StaffDoc[] = [];
-      snap.forEach(doc => {
-        fetchedRiders.push({ ...doc.data(), uid: doc.id } as StaffDoc);
-      });
-      setRiders(fetchedRiders);
-    } catch (err) {
-      console.warn("Failed to fetch riders", err);
-    } finally {
-      setLoadingRiders(false);
-    }
-  };
+  }, [visible, initRoster]);
 
   const handleConfirm = async () => {
     if (!selectedRider) return;

@@ -1240,4 +1240,70 @@ describe('getTopEligibleTask', () => {
       expect(result).toBeNull();
     });
   });
+
+  describe('O(P) scalability & orderById map parity', () => {
+    it('returns identical results with or without pre-indexed orderById and runs fast on 250 processes / 600 orders', () => {
+      const largeOrders: any[] = [];
+      const orderById: Record<string, any> = {};
+      for (let i = 0; i < 600; i++) {
+        const id = `ord_${i}`;
+        const ord = {
+          id,
+          status: i < 200 ? 'processing' : i < 210 ? 'pickup_completed' : 'delivered',
+          userId: `u_${i}`,
+          serviceType: i % 2 === 0 ? 'wash_fold' : 'ironing',
+        };
+        largeOrders.push(ord);
+        orderById[id] = ord;
+      }
+
+      const largeProcesses: OpsProcess[] = [];
+      for (let i = 0; i < 250; i++) {
+        const ordId = `ord_${i}`;
+        const step = i === 120 ? 'getting_dried' : i % 3 === 0 ? 'packaging' : 'tagging';
+        largeProcesses.push(
+          makeProcess({
+            id: `proc_${i}`,
+            orderId: ordId,
+            steps: step === 'getting_dried' ? ['tagging', 'getting_washed', 'getting_dried', 'packaging'] : [step],
+            currentIndex: step === 'getting_dried' ? 2 : 0,
+            status: step,
+            stages: {
+              [step]: { queuedAt: 1_700_000_000_000 + i * 1000 } as any,
+            },
+          })
+        );
+      }
+
+      const t0 = Date.now();
+      const withoutMap = getTopEligibleTask(
+        largeProcesses,
+        largeOrders,
+        'h_abdul',
+        'helper',
+        null,
+        { washers: 2, dryers: 2, ironingStations: 2 },
+        true,
+        ABDUL_PHONE
+      );
+      const withMap = getTopEligibleTask(
+        largeProcesses,
+        largeOrders,
+        'h_abdul',
+        'helper',
+        null,
+        { washers: 2, dryers: 2, ironingStations: 2 },
+        true,
+        ABDUL_PHONE,
+        false,
+        null,
+        orderById
+      );
+      const elapsedMs = Date.now() - t0;
+
+      expect(withoutMap?.id).toBe('proc_120');
+      expect(withMap?.id).toBe(withoutMap?.id);
+      expect(elapsedMs).toBeLessThan(100);
+    });
+  });
 });

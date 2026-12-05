@@ -120,5 +120,11 @@ class SpinzoOverlayModule : Module() {
         Function("clearPendingAcceptedOrder") {
             SpinzoOverlayManager.clearPendingAcceptedOrder()
         }
+
+        OnDestroy {
+            Handler(Looper.getMainLooper()).post {
+                SpinzoOverlayManager.shutdown()
+            }
+        }
     }
 }

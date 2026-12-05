@@ -1,9 +1,19 @@
 import { create } from 'zustand';
-import { Alert } from 'react-native';
-import { auth, db } from '../config/firebase';
-import { doc, onSnapshot, setDoc, updateDoc, getDoc, Unsubscribe } from '../config/firebase';
+import { Alert, Platform, Vibration } from 'react-native';
+import {
+  db,
+  doc,
+  onSnapshot,
+  getDoc,
+  writeBatch,
+  Unsubscribe,
+} from '../config/firebase';
 import { useAuthStore } from './authStore';
-import { useOpsStaffStore } from './opsStaffStore';
+import { syncFCMToken } from './opsStaffStore';
+import { primeAlerts, stopAlarm } from '../utils/alerts';
+import { cancelAllStageNudgeTimers } from '../utils/systemNotifications';
+import { useWasherReminderStore } from './washerReminderStore';
+import { SpinzoOverlay } from 'spinzo-overlay';
 
 export type AttendanceStatus = 'off' | 'working' | 'lunch' | 'short_break';
 
@@ -54,14 +64,18 @@ interface AttendanceState {
   lunchIn: () => Promise<void>;
   shortBreakOut: () => Promise<void>;
   shortBreakIn: () => Promise<void>;
+  startLunch: () => Promise<void>;
+  endLunch: () => Promise<void>;
+  startShortBreak: () => Promise<void>;
+  endShortBreak: () => Promise<void>;
   clockOut: () => Promise<void>;
   getLunchLimit: () => number;
+  reset: () => void;
 }
 
 let unsubShift: Unsubscribe | null = null;
-let lunchTicker: NodeJS.Timeout | null = null;
-let breakTicker: NodeJS.Timeout | null = null;
 let activeAttendanceKey: string | null = null;
+let checkedYesterdayForKey: string | null = null;
 
 const formatDateStr = (d: Date) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -74,301 +88,543 @@ const getYesterdayStr = () => {
   return formatDateStr(d);
 };
 
-export const useAttendanceStore = create<AttendanceState>((set, get) => ({
-  currentShift: null,
-  status: 'off',
-  isLoading: false,
-  lunchOverdue: false,
-  lunchRemainingMs: HELPER_LUNCH_LIMIT_MS, // default; getLunchLimit() resolves per role
-  shortBreakRemainingMs: SHORT_BREAK_LIMIT_MS,
-  shortBreakOverdue: false,
-  shortBreakCount: 0,
-
-  initializeListener: (force?: boolean) => {
-    const user = useAuthStore.getState().user;
-    if (!user) {
-      unsubShift?.();
-      unsubShift = null;
-      activeAttendanceKey = null;
-      if (lunchTicker) clearInterval(lunchTicker);
-      if (breakTicker) clearInterval(breakTicker);
-      set({ currentShift: null, status: 'off' });
-      return;
-    }
-
-    const today = getTodayStr();
-    const key = `${user.id}_${today}`;
-    if (activeAttendanceKey === key && unsubShift && !force) return;
-
-    unsubShift?.();
-    activeAttendanceKey = key;
-    if (lunchTicker) clearInterval(lunchTicker);
-    if (breakTicker) clearInterval(breakTicker);
-
-    const attachShiftSnapshot = (dateKey: string) => {
-      unsubShift?.();
-      const shiftRef = doc(db, `ops_attendance/${user.id}/shifts`, dateKey);
-      unsubShift = onSnapshot(shiftRef, (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as ShiftDoc;
-          if (!data.shortBreaks) data.shortBreaks = [];
-          set({ currentShift: data, status: data.status, shortBreakCount: (data.shortBreaks || []).filter(b => b.endAt !== null).length });
-
-          if (breakTicker) clearInterval(breakTicker);
-          if (data.status === 'short_break') {
-            const activeBreak = (data.shortBreaks || []).find(b => b.endAt === null);
-            if (activeBreak) {
-              const tickFn = () => {
-                const elapsed = Date.now() - activeBreak.startAt;
-                const remaining = SHORT_BREAK_LIMIT_MS - elapsed;
-                set({
-                  shortBreakRemainingMs: Math.max(0, remaining),
-                  shortBreakOverdue: remaining <= 0,
-                });
-              };
-              tickFn();
-              breakTicker = setInterval(tickFn, 1000);
-            }
-          } else {
-            set({ shortBreakRemainingMs: SHORT_BREAK_LIMIT_MS, shortBreakOverdue: false });
-          }
-
-          if (lunchTicker) clearInterval(lunchTicker);
-          const lunchLimitForRole = get().getLunchLimit();
-          if (data.status === 'lunch' && data.lunch && !data.lunch.endAt) {
-            const tickFn = () => {
-              const elapsed = Date.now() - data.lunch!.startAt;
-              const remaining = lunchLimitForRole - elapsed;
-              set({
-                lunchRemainingMs: Math.max(0, remaining),
-                lunchOverdue: remaining <= 0,
-              });
-            };
-            tickFn();
-            lunchTicker = setInterval(tickFn, 1000);
-          } else {
-            set({ lunchRemainingMs: lunchLimitForRole, lunchOverdue: false });
-          }
-        } else {
-          set({ currentShift: null, status: 'off', lunchRemainingMs: get().getLunchLimit(), lunchOverdue: false });
-        }
-      });
-    };
-
-    // If staff clocked in before midnight and is still working past 12:00 AM, stay attached
-    // to their open shift so they can cleanly clock out at 12:00–1:00 AM+.
-    const yesterday = getYesterdayStr();
-    const todayRef = doc(db, `ops_attendance/${user.id}/shifts`, today);
-    const yesterdayRef = doc(db, `ops_attendance/${user.id}/shifts`, yesterday);
-
-    attachShiftSnapshot(today);
-    Promise.all([getDoc(todayRef), getDoc(yesterdayRef)])
-      .then(([todaySnap, yesterdaySnap]) => {
-        if (activeAttendanceKey !== key) return;
-        if (!todaySnap.exists() && yesterdaySnap.exists()) {
-          const prev = yesterdaySnap.data() as ShiftDoc;
-          if (prev.status !== 'off' && !prev.logoutAt) {
-            attachShiftSnapshot(yesterday);
-          }
-        }
-      })
-      .catch(() => {
-        // Non-fatal: keep listening on today's shift doc
-      });
-  },
-
-  getLunchLimit: () => {
-    const role = useAuthStore.getState().activeRole;
-    return role === 'rider' ? RIDER_LUNCH_LIMIT_MS : HELPER_LUNCH_LIMIT_MS;
-  },
-
-  clockIn: async (storeId) => {
-    const user = useAuthStore.getState().user;
-    if (!user) {
-      Alert.alert('Authentication Error', 'User not found. Please log in again.');
-      return;
-    }
-    set({ isLoading: true });
+function triggerTapHaptic() {
+  if (Platform.OS === 'android') {
     try {
-      const today = getTodayStr();
-      const shiftRef = doc(db, `ops_attendance/${user.id}/shifts`, today);
-
-      // Check if late (after 8:30 AM)
-      const now = new Date();
-      const minutesSinceMidnight = now.getHours() * 60 + now.getMinutes();
-      const lateFine = minutesSinceMidnight > LATE_LOGIN_CUTOFF ? FINE_AMOUNT : 0;
-
-      const snap = await getDoc(shiftRef);
-      if (!snap.exists()) {
-        const newShift: ShiftDoc = {
-          staffId: user.id,
-          date: today,
-          storeId,
-          loginAt: Date.now(),
-          logoutAt: null,
-          status: 'working',
-          lunch: null,
-          shortBreaks: [],
-          totalWorkMs: 0,
-          totalLunchMs: 0,
-          lateFine,
-        };
-        await setDoc(shiftRef, newShift);
-      } else {
-        await updateDoc(shiftRef, { status: 'working', logoutAt: null, storeId, lateFine });
-      }
-
-      // Ensure listener is attached to today's shift (in case previous session stayed on yesterday's past-midnight shift)
-      get().initializeListener(true);
-
-      if (lateFine > 0) {
-        Alert.alert('Late Login', `You logged in after 8:30 AM. A fine of ₹${lateFine} has been applied.`);
-      }
-
-      // Sync with ops_staff for order assignment
-      await useOpsStaffStore.getState().goOnShift(user.id, user.role, user.phone, user.name, { storeId });
-    } catch (err: any) {
-      console.error('Failed to clock in:', err);
-      Alert.alert('Clock In Failed', err?.message || 'Failed to update attendance shift. Please check your network and try again.');
-    } finally {
-      set({ isLoading: false });
+      Vibration.vibrate(15);
+    } catch {
+      // non-fatal
     }
-  },
+  }
+}
 
-  lunchOut: async () => {
+function computeDerivedMetrics(
+  shift: ShiftDoc | null,
+  lunchLimitMs: number
+): Pick<
+  AttendanceState,
+  'lunchOverdue' | 'lunchRemainingMs' | 'shortBreakRemainingMs' | 'shortBreakOverdue' | 'shortBreakCount'
+> {
+  if (!shift) {
+    return {
+      lunchOverdue: false,
+      lunchRemainingMs: lunchLimitMs,
+      shortBreakRemainingMs: SHORT_BREAK_LIMIT_MS,
+      shortBreakOverdue: false,
+      shortBreakCount: 0,
+    };
+  }
+
+  const now = Date.now();
+  const breaks = shift.shortBreaks || [];
+  const shortBreakCount = breaks.filter((b) => b.endAt !== null).length;
+
+  let shortBreakRemainingMs = SHORT_BREAK_LIMIT_MS;
+  let shortBreakOverdue = false;
+  if (shift.status === 'short_break') {
+    const activeBreak = breaks.find((b) => b.endAt === null);
+    if (activeBreak) {
+      const remaining = SHORT_BREAK_LIMIT_MS - (now - activeBreak.startAt);
+      shortBreakRemainingMs = Math.max(0, remaining);
+      shortBreakOverdue = remaining <= 0;
+    }
+  }
+
+  let lunchRemainingMs = lunchLimitMs;
+  let lunchOverdue = false;
+  if (shift.status === 'lunch' && shift.lunch && !shift.lunch.endAt) {
+    const remaining = lunchLimitMs - (now - shift.lunch.startAt);
+    lunchRemainingMs = Math.max(0, remaining);
+    lunchOverdue = remaining <= 0;
+  }
+
+  return {
+    lunchOverdue,
+    lunchRemainingMs,
+    shortBreakRemainingMs,
+    shortBreakOverdue,
+    shortBreakCount,
+  };
+}
+
+function applyBreakSideEffects(isBreak: boolean) {
+  if (Platform.OS === 'android') {
+    (SpinzoOverlay as any).setOnBreak?.(isBreak);
+  }
+  if (isBreak) {
+    stopAlarm();
+    cancelAllStageNudgeTimers();
+    useWasherReminderStore.getState().dismissReminder();
+    if (Platform.OS === 'android') {
+      SpinzoOverlay.dismissOverlay();
+    }
+  }
+}
+
+export const useAttendanceStore = create<AttendanceState>((set, get) => {
+  const startLunchImpl = async () => {
     const { currentShift } = get();
     if (!currentShift || currentShift.status !== 'working') return;
     if (currentShift.lunch) return; // Only 1 lunch allowed
 
-    set({ isLoading: true });
+    const user = useAuthStore.getState().user;
+    if (!user) return;
+
+    const prevShift = currentShift;
+    const prevStatus = get().status;
+    const now = Date.now();
+    const nextLunch = { startAt: now, endAt: null };
+    const optimisticShift: ShiftDoc = {
+      ...currentShift,
+      status: 'lunch',
+      lunch: nextLunch,
+    };
+
+    triggerTapHaptic();
+    applyBreakSideEffects(true);
+    set({
+      currentShift: optimisticShift,
+      status: 'lunch',
+      ...computeDerivedMetrics(optimisticShift, get().getLunchLimit()),
+    });
+
     try {
-      const user = useAuthStore.getState().user;
-      if (!user) return;
       const shiftRef = doc(db, `ops_attendance/${user.id}/shifts`, currentShift.date);
-      
-      await updateDoc(shiftRef, {
+      const staffRef = doc(db, 'ops_staff', user.id);
+      const batch = writeBatch(db);
+      batch.update(shiftRef, {
         status: 'lunch',
-        lunch: { startAt: Date.now(), endAt: null },
+        lunch: nextLunch,
       });
-      await useOpsStaffStore.getState().setBreakState(user.id, 'lunch');
+      batch.set(
+        staffRef,
+        {
+          onBreak: true,
+          attendanceStatus: 'lunch',
+        },
+        { merge: true }
+      );
+      await batch.commit();
     } catch (err) {
       console.error('Failed to start lunch:', err);
-    } finally {
-      set({ isLoading: false });
+      applyBreakSideEffects(false);
+      set({
+        currentShift: prevShift,
+        status: prevStatus,
+        ...computeDerivedMetrics(prevShift, get().getLunchLimit()),
+      });
     }
-  },
+  };
 
-  lunchIn: async () => {
+  const endLunchImpl = async () => {
     const { currentShift } = get();
     if (!currentShift || currentShift.status !== 'lunch' || !currentShift.lunch) return;
 
-    set({ isLoading: true });
+    const user = useAuthStore.getState().user;
+    if (!user) return;
+
+    const prevShift = currentShift;
+    const prevStatus = get().status;
+    const now = Date.now();
+    const lunch = { ...currentShift.lunch, endAt: now };
+    const duration = lunch.endAt - lunch.startAt;
+    const limitMs = get().getLunchLimit();
+    const lunchOvertimeFine = duration > limitMs ? FINE_AMOUNT : 0;
+    const totalLunchMs = (currentShift.totalLunchMs || 0) + duration;
+
+    const optimisticShift: ShiftDoc = {
+      ...currentShift,
+      status: 'working',
+      lunch,
+      totalLunchMs,
+      lunchOvertimeFine,
+    };
+
+    triggerTapHaptic();
+    applyBreakSideEffects(false);
+    set({
+      currentShift: optimisticShift,
+      status: 'working',
+      ...computeDerivedMetrics(optimisticShift, limitMs),
+    });
+
     try {
-      const user = useAuthStore.getState().user;
-      if (!user) return;
       const shiftRef = doc(db, `ops_attendance/${user.id}/shifts`, currentShift.date);
-
-      const lunch = { ...currentShift.lunch, endAt: Date.now() };
-      const duration = lunch.endAt - lunch.startAt;
-      const limit = get().getLunchLimit();
-      const lunchOvertimeFine = duration > limit ? FINE_AMOUNT : 0;
-
-      await updateDoc(shiftRef, {
+      const staffRef = doc(db, 'ops_staff', user.id);
+      const batch = writeBatch(db);
+      batch.update(shiftRef, {
         status: 'working',
         lunch,
-        totalLunchMs: (currentShift.totalLunchMs || 0) + duration,
+        totalLunchMs,
         lunchOvertimeFine,
       });
-      await useOpsStaffStore.getState().setBreakState(user.id, 'working');
+      batch.set(
+        staffRef,
+        {
+          onBreak: false,
+          attendanceStatus: 'working',
+        },
+        { merge: true }
+      );
+      await batch.commit();
 
       if (lunchOvertimeFine > 0) {
         Alert.alert('Lunch Overtime', `Your lunch exceeded the time limit. A fine of ₹${lunchOvertimeFine} has been applied.`);
       }
     } catch (err) {
       console.error('Failed to end lunch:', err);
-    } finally {
-      set({ isLoading: false });
+      applyBreakSideEffects(true);
+      set({
+        currentShift: prevShift,
+        status: prevStatus,
+        ...computeDerivedMetrics(prevShift, limitMs),
+      });
     }
-  },
+  };
 
-  shortBreakOut: async () => {
+  const startShortBreakImpl = async () => {
     const { currentShift } = get();
     if (!currentShift || currentShift.status !== 'working') return;
-    
+
     const existingBreaks = currentShift.shortBreaks || [];
     if (existingBreaks.length >= MAX_SHORT_BREAKS) return; // Reached limit
 
-    set({ isLoading: true });
+    const user = useAuthStore.getState().user;
+    if (!user) return;
+
+    const prevShift = currentShift;
+    const prevStatus = get().status;
+    const newBreak: ShortBreak = { startAt: Date.now(), endAt: null };
+    const updatedBreaks = [...existingBreaks, newBreak];
+    const optimisticShift: ShiftDoc = {
+      ...currentShift,
+      status: 'short_break',
+      shortBreaks: updatedBreaks,
+    };
+
+    triggerTapHaptic();
+    applyBreakSideEffects(true);
+    set({
+      currentShift: optimisticShift,
+      status: 'short_break',
+      ...computeDerivedMetrics(optimisticShift, get().getLunchLimit()),
+    });
+
     try {
-      const user = useAuthStore.getState().user;
-      if (!user) return;
       const shiftRef = doc(db, `ops_attendance/${user.id}/shifts`, currentShift.date);
-      
-      const newBreak = { startAt: Date.now(), endAt: null };
-      
-      await updateDoc(shiftRef, {
+      const staffRef = doc(db, 'ops_staff', user.id);
+      const batch = writeBatch(db);
+      batch.update(shiftRef, {
         status: 'short_break',
-        shortBreaks: [...existingBreaks, newBreak],
+        shortBreaks: updatedBreaks,
       });
-      await useOpsStaffStore.getState().setBreakState(user.id, 'short_break');
+      batch.set(
+        staffRef,
+        {
+          onBreak: true,
+          attendanceStatus: 'short_break',
+        },
+        { merge: true }
+      );
+      await batch.commit();
     } catch (err) {
       console.error('Failed to start short break:', err);
-    } finally {
-      set({ isLoading: false });
+      applyBreakSideEffects(false);
+      set({
+        currentShift: prevShift,
+        status: prevStatus,
+        ...computeDerivedMetrics(prevShift, get().getLunchLimit()),
+      });
     }
-  },
+  };
 
-  shortBreakIn: async () => {
+  const endShortBreakImpl = async () => {
     const { currentShift } = get();
     if (!currentShift || currentShift.status !== 'short_break') return;
-    
+
     const existingBreaks = currentShift.shortBreaks || [];
-    const activeBreakIndex = existingBreaks.findIndex(b => b.endAt === null);
+    const activeBreakIndex = existingBreaks.findIndex((b) => b.endAt === null);
     if (activeBreakIndex === -1) return;
 
-    set({ isLoading: true });
+    const user = useAuthStore.getState().user;
+    if (!user) return;
+
+    const prevShift = currentShift;
+    const prevStatus = get().status;
+    const updatedBreaks = [...existingBreaks];
+    updatedBreaks[activeBreakIndex] = {
+      ...updatedBreaks[activeBreakIndex],
+      endAt: Date.now(),
+    };
+    const optimisticShift: ShiftDoc = {
+      ...currentShift,
+      status: 'working',
+      shortBreaks: updatedBreaks,
+    };
+
+    triggerTapHaptic();
+    applyBreakSideEffects(false);
+    set({
+      currentShift: optimisticShift,
+      status: 'working',
+      ...computeDerivedMetrics(optimisticShift, get().getLunchLimit()),
+    });
+
     try {
-      const user = useAuthStore.getState().user;
-      if (!user) return;
       const shiftRef = doc(db, `ops_attendance/${user.id}/shifts`, currentShift.date);
-      
-      const updatedBreaks = [...existingBreaks];
-      updatedBreaks[activeBreakIndex] = {
-        ...updatedBreaks[activeBreakIndex],
-        endAt: Date.now()
-      };
-      
-      await updateDoc(shiftRef, {
+      const staffRef = doc(db, 'ops_staff', user.id);
+      const batch = writeBatch(db);
+      batch.update(shiftRef, {
         status: 'working',
         shortBreaks: updatedBreaks,
       });
-      await useOpsStaffStore.getState().setBreakState(user.id, 'working');
+      batch.set(
+        staffRef,
+        {
+          onBreak: false,
+          attendanceStatus: 'working',
+        },
+        { merge: true }
+      );
+      await batch.commit();
     } catch (err) {
       console.error('Failed to end short break:', err);
-    } finally {
-      set({ isLoading: false });
+      applyBreakSideEffects(true);
+      set({
+        currentShift: prevShift,
+        status: prevStatus,
+        ...computeDerivedMetrics(prevShift, get().getLunchLimit()),
+      });
     }
-  },
+  };
 
-  clockOut: async () => {
-    const { currentShift } = get();
-    if (!currentShift) return;
+  return {
+    currentShift: null,
+    status: 'off',
+    isLoading: false,
+    lunchOverdue: false,
+    lunchRemainingMs: HELPER_LUNCH_LIMIT_MS, // default; getLunchLimit() resolves per role
+    shortBreakRemainingMs: SHORT_BREAK_LIMIT_MS,
+    shortBreakOverdue: false,
+    shortBreakCount: 0,
 
-    set({ isLoading: true });
-    try {
+    initializeListener: (force?: boolean) => {
+      const user = useAuthStore.getState().user;
+      if (!user) {
+        unsubShift?.();
+        unsubShift = null;
+        activeAttendanceKey = null;
+        checkedYesterdayForKey = null;
+        set({
+          currentShift: null,
+          status: 'off',
+          ...computeDerivedMetrics(null, get().getLunchLimit()),
+        });
+        return;
+      }
+
+      const today = getTodayStr();
+      const key = `${user.id}_${today}`;
+      if (activeAttendanceKey === key && unsubShift && !force) return;
+
+      unsubShift?.();
+      activeAttendanceKey = key;
+      checkedYesterdayForKey = null;
+
+      const attachShiftSnapshot = (dateKey: string, allowYesterdayFallback: boolean) => {
+        unsubShift?.();
+        const shiftRef = doc(db, `ops_attendance/${user.id}/shifts`, dateKey);
+        const currentUnsub = onSnapshot(shiftRef, (snap) => {
+          if (unsubShift !== currentUnsub) return;
+          const lunchLimitForRole = get().getLunchLimit();
+          if (snap.exists()) {
+            const raw = snap.data() as ShiftDoc;
+            const data: ShiftDoc = {
+              ...raw,
+              shortBreaks: raw.shortBreaks || [],
+            };
+            set({
+              currentShift: data,
+              status: data.status,
+              ...computeDerivedMetrics(data, lunchLimitForRole),
+            });
+          } else {
+            set({
+              currentShift: null,
+              status: 'off',
+              ...computeDerivedMetrics(null, lunchLimitForRole),
+            });
+
+            // Only if today's shift doc does NOT exist, check yesterday ONCE for an open past-midnight shift.
+            // Eliminates the redundant getDoc(todayRef) read on every listener init.
+            if (allowYesterdayFallback && checkedYesterdayForKey !== key) {
+              checkedYesterdayForKey = key;
+              const yesterday = getYesterdayStr();
+              const yesterdayRef = doc(db, `ops_attendance/${user.id}/shifts`, yesterday);
+              getDoc(yesterdayRef)
+                .then((yesterdaySnap) => {
+                  if (activeAttendanceKey !== key) return;
+                  if (yesterdaySnap.exists()) {
+                    const prev = yesterdaySnap.data() as ShiftDoc;
+                    if (prev.status !== 'off' && !prev.logoutAt) {
+                      attachShiftSnapshot(yesterday, false);
+                    }
+                  }
+                })
+                .catch(() => {
+                  // Non-fatal: keep listening on today's shift doc
+                });
+            }
+          }
+        });
+        unsubShift = currentUnsub;
+      };
+
+      attachShiftSnapshot(today, true);
+    },
+
+    getLunchLimit: () => {
+      const role = useAuthStore.getState().activeRole;
+      return role === 'rider' ? RIDER_LUNCH_LIMIT_MS : HELPER_LUNCH_LIMIT_MS;
+    },
+
+    clockIn: async (storeId) => {
+      const user = useAuthStore.getState().user;
+      if (!user) {
+        Alert.alert('Authentication Error', 'User not found. Please log in again.');
+        return;
+      }
+
+      const prevShift = get().currentShift;
+      const prevStatus = get().status;
+      const today = getTodayStr();
+      const nowMs = Date.now();
+      const nowDate = new Date(nowMs);
+      const minutesSinceMidnight = nowDate.getHours() * 60 + nowDate.getMinutes();
+      const lateFine = minutesSinceMidnight > LATE_LOGIN_CUTOFF ? FINE_AMOUNT : 0;
+
+      const isSameDayResume = prevShift?.date === today;
+      const optimisticShift: ShiftDoc = isSameDayResume
+        ? {
+            ...prevShift,
+            status: 'working',
+            logoutAt: null,
+            storeId,
+            lateFine: prevShift.lateFine ?? lateFine,
+          }
+        : {
+            staffId: user.id,
+            date: today,
+            storeId,
+            loginAt: nowMs,
+            logoutAt: null,
+            status: 'working',
+            lunch: null,
+            shortBreaks: [],
+            totalWorkMs: 0,
+            totalLunchMs: 0,
+            lateFine,
+          };
+
+      // Instant 0ms optimistic state + native shift flags
+      triggerTapHaptic();
+      primeAlerts();
+      if (Platform.OS === 'android') {
+        SpinzoOverlay.setOnShift(true);
+        (SpinzoOverlay as any).setOnBreak?.(false);
+      }
+
+      const lunchLimitMs = get().getLunchLimit();
+      set({
+        currentShift: optimisticShift,
+        status: 'working',
+        ...computeDerivedMetrics(optimisticShift, lunchLimitMs),
+      });
+
+      try {
+        const shiftRef = doc(db, `ops_attendance/${user.id}/shifts`, today);
+        const staffRef = doc(db, 'ops_staff', user.id);
+        const batch = writeBatch(db);
+
+        if (isSameDayResume) {
+          batch.set(
+            shiftRef,
+            { status: 'working', logoutAt: null, storeId, lateFine: optimisticShift.lateFine },
+            { merge: true }
+          );
+        } else {
+          batch.set(shiftRef, optimisticShift, { merge: true });
+        }
+
+        batch.set(
+          staffRef,
+          {
+            uid: user.id,
+            role: user.role,
+            phone: user.phone,
+            name: user.name || '',
+            onShift: true,
+            onBreak: false,
+            attendanceStatus: 'working',
+            shiftStartAt: nowDate,
+            storeId,
+          },
+          { merge: true }
+        );
+
+        await batch.commit();
+
+        // Ensure listener is attached to today's shift (in case previous session stayed on yesterday's past-midnight shift)
+        if (activeAttendanceKey !== `${user.id}_${today}` || !unsubShift) {
+          get().initializeListener(true);
+        }
+
+        // Fire-and-forget FCM token sync (guarded against redundant writes)
+        syncFCMToken(user.id).catch(() => {});
+
+        if (lateFine > 0) {
+          Alert.alert('Late Login', `You logged in after 8:30 AM. A fine of ₹${lateFine} has been applied.`);
+        }
+      } catch (err: any) {
+        console.error('Failed to clock in:', err);
+        if (Platform.OS === 'android') {
+          SpinzoOverlay.setOnShift(prevStatus !== 'off');
+        }
+        set({
+          currentShift: prevShift,
+          status: prevStatus,
+          ...computeDerivedMetrics(prevShift, lunchLimitMs),
+        });
+        Alert.alert('Clock In Failed', err?.message || 'Failed to update attendance shift. Please check your network and try again.');
+      }
+    },
+
+    lunchOut: startLunchImpl,
+    lunchIn: endLunchImpl,
+    shortBreakOut: startShortBreakImpl,
+    shortBreakIn: endShortBreakImpl,
+    startLunch: startLunchImpl,
+    endLunch: endLunchImpl,
+    startShortBreak: startShortBreakImpl,
+    endShortBreak: endShortBreakImpl,
+
+    clockOut: async () => {
+      const { currentShift } = get();
+      if (!currentShift) return;
+
       const user = useAuthStore.getState().user;
       if (!user) return;
-      const shiftRef = doc(db, `ops_attendance/${user.id}/shifts`, currentShift.date);
-      const now = Date.now();
 
-      // Check early logout (before 10 PM on the same shift day — never penalize past-midnight clock-outs)
+      const prevShift = currentShift;
+      const prevStatus = get().status;
+      const now = Date.now();
       const logoutH = new Date(now).getHours();
       const logoutMin = new Date(now).getMinutes();
       const minutesSinceMidnight = logoutH * 60 + logoutMin;
       const isSameCalendarDay = currentShift.date === getTodayStr();
       const earlyLogoutFine = isSameCalendarDay && minutesSinceMidnight < EARLY_LOGOUT_CUTOFF ? FINE_AMOUNT : 0;
 
-      const updates: any = {
+      const updates: Record<string, any> = {
         status: 'off',
         logoutAt: now,
         earlyLogoutFine,
@@ -380,19 +636,76 @@ export const useAttendanceStore = create<AttendanceState>((set, get) => ({
         updates.totalLunchMs = (currentShift.totalLunchMs || 0) + (now - currentShift.lunch.startAt);
       }
 
-      await updateDoc(shiftRef, updates);
-      if (lunchTicker) clearInterval(lunchTicker);
+      const optimisticShift: ShiftDoc = {
+        ...currentShift,
+        ...updates,
+      };
 
-      if (earlyLogoutFine > 0) {
-        Alert.alert('Early Logout', `You logged out before 10 PM. A fine of ₹${earlyLogoutFine} has been applied.`);
+      triggerTapHaptic();
+      stopAlarm();
+      cancelAllStageNudgeTimers();
+      useWasherReminderStore.getState().dismissReminder();
+      if (Platform.OS === 'android') {
+        SpinzoOverlay.setOnShift(false);
+        (SpinzoOverlay as any).setOnBreak?.(false);
+        SpinzoOverlay.dismissOverlay();
       }
 
-      // Sync with ops_staff to stop receiving new orders
-      await useOpsStaffStore.getState().goOffShift(user.id);
-    } catch (err) {
-      console.error('Failed to clock out:', err);
-    } finally {
-      set({ isLoading: false });
-    }
-  },
-}));
+      const lunchLimitMs = get().getLunchLimit();
+      set({
+        currentShift: optimisticShift,
+        status: 'off',
+        ...computeDerivedMetrics(optimisticShift, lunchLimitMs),
+      });
+
+      try {
+        const shiftRef = doc(db, `ops_attendance/${user.id}/shifts`, currentShift.date);
+        const staffRef = doc(db, 'ops_staff', user.id);
+        const batch = writeBatch(db);
+        batch.update(shiftRef, updates);
+        batch.set(
+          staffRef,
+          {
+            onShift: false,
+            onBreak: false,
+            attendanceStatus: 'off',
+            shiftEndAt: new Date(now),
+          },
+          { merge: true }
+        );
+        await batch.commit();
+
+        if (earlyLogoutFine > 0) {
+          Alert.alert('Early Logout', `You logged out before 10 PM. A fine of ₹${earlyLogoutFine} has been applied.`);
+        }
+      } catch (err) {
+        console.error('Failed to clock out:', err);
+        if (Platform.OS === 'android') {
+          SpinzoOverlay.setOnShift(prevStatus !== 'off');
+        }
+        set({
+          currentShift: prevShift,
+          status: prevStatus,
+          ...computeDerivedMetrics(prevShift, lunchLimitMs),
+        });
+      }
+    },
+
+    reset: () => {
+      unsubShift?.();
+      unsubShift = null;
+      activeAttendanceKey = null;
+      checkedYesterdayForKey = null;
+      set({
+        currentShift: null,
+        status: 'off',
+        isLoading: false,
+        lunchOverdue: false,
+        lunchRemainingMs: HELPER_LUNCH_LIMIT_MS,
+        shortBreakRemainingMs: SHORT_BREAK_LIMIT_MS,
+        shortBreakOverdue: false,
+        shortBreakCount: 0,
+      });
+    },
+  };
+});

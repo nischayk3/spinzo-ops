@@ -1,4 +1,4 @@
-import { OpsProcess, currentStep, isDone, holdsBusyStage, isHelperBusy, isMachineStep, isActivelyLoadingMachine, isHelperDoingHandsOn } from './opsProcess';
+import { OpsProcess, currentStep, isDone, holdsBusyStage, isMachineStep } from './opsProcess';
 import { StoreResources } from '../store/storeResourcesStore';
 import type { HelperAssignmentRules, HelperStageKey, HelperStageRuleMap } from '../store/helperRulesStore';
 
@@ -26,10 +26,15 @@ export function normalizePhone(raw?: string | null): string {
   return raw.trim();
 }
 
+const NORM_SAMSUL = normalizePhone(SAMSUL_PHONE);
+const NORM_ABDUR = normalizePhone(ABDUR_PHONE);
+const NORM_ABDUL = normalizePhone(ABDUL_PHONE);
+const NORM_TAHIRUL = normalizePhone(TAHIRUL_PHONE);
+const IRONING_PRIORITY_NORM_SET = new Set(IRONING_PRIORITY_PHONES.map((p) => normalizePhone(p)));
+
 export function isIroningEligiblePhone(phone?: string | null): boolean {
   if (!phone) return false;
-  const norm = normalizePhone(phone);
-  return IRONING_PRIORITY_PHONES.some(p => normalizePhone(p) === norm);
+  return IRONING_PRIORITY_NORM_SET.has(normalizePhone(phone));
 }
 
 const RULE_STAGES = new Set<HelperStageKey>([
@@ -73,23 +78,55 @@ export function isHelperAllowedForStage(
 
 /** Count how many processes globally are actively running a given step type. */
 export function countRunningMachines(processes: OpsProcess[], stepType: string): number {
-  return processes.filter(p => {
+  let count = 0;
+  for (let i = 0; i < processes.length; i++) {
+    const p = processes[i];
     const cur = currentStep(p);
-    if (cur !== stepType) return false;
+    if (cur !== stepType) continue;
     const stage = p.stages[cur];
-    // "Running" = startedAt exists but completedAt doesn't
-    return !!stage?.startedAt && !stage?.completedAt;
-  }).length;
+    if (stage?.startedAt && !stage?.completedAt) count += 1;
+  }
+  return count;
 }
 
 /** Count total pending orders for a stage (waiting or running, not completed). */
 export function countPendingStageOrders(processes: OpsProcess[], stepType: string): number {
-  return processes.filter(p => {
+  let count = 0;
+  for (let i = 0; i < processes.length; i++) {
+    const p = processes[i];
     const cur = currentStep(p);
-    if (cur !== stepType) return false;
+    if (cur !== stepType) continue;
     const stage = p.stages[cur];
-    return !stage?.completedAt;
-  }).length;
+    if (!stage?.completedAt) count += 1;
+  }
+  return count;
+}
+
+function checkCapacityFromCounts(
+  step: string,
+  runningCounts: Record<string, number>,
+  pendingCounts: Record<string, number>,
+  resources: StoreResources
+): boolean {
+  switch (step) {
+    case 'getting_washed': {
+      const running = runningCounts.getting_washed || 0;
+      if (running >= resources.washers) return true;
+      const pending = pendingCounts.getting_washed || 0;
+      return pending >= resources.washers * 2;
+    }
+    case 'getting_dried': {
+      return (runningCounts.getting_dried || 0) >= resources.dryers;
+    }
+    case 'getting_ironed': {
+      const running = runningCounts.getting_ironed || 0;
+      if (running >= resources.ironingStations) return true;
+      const pending = pendingCounts.getting_ironed || 0;
+      return pending >= resources.ironingStations * 2;
+    }
+    default:
+      return false; // tagging, packaging, prestain don't need machine buffers
+  }
 }
 
 /** Check if the required machine/resource or buffer for a step is at capacity. */
@@ -100,26 +137,22 @@ export function isMachineOrBufferAtCapacity(
 ): boolean {
   switch (step) {
     case 'getting_washed': {
-      // Running capacity: max active running washers
       const running = countRunningMachines(processes, 'getting_washed');
       if (running >= resources.washers) return true;
-      // Buffer rule: 2 pending orders per active washer (e.g. 2 washers -> 4 pending orders)
       const pending = countPendingStageOrders(processes, 'getting_washed');
-      return pending >= (resources.washers * 2);
+      return pending >= resources.washers * 2;
     }
     case 'getting_dried': {
       return countRunningMachines(processes, 'getting_dried') >= resources.dryers;
     }
     case 'getting_ironed': {
-      // Running capacity: max active running ironing stations
       const running = countRunningMachines(processes, 'getting_ironed');
       if (running >= resources.ironingStations) return true;
-      // Buffer rule: 2 pending orders per active iron station (e.g. 2 stations -> 4 pending orders)
       const pending = countPendingStageOrders(processes, 'getting_ironed');
-      return pending >= (resources.ironingStations * 2);
+      return pending >= resources.ironingStations * 2;
     }
     default:
-      return false; // tagging, packaging, prestain don't need machine buffers
+      return false;
   }
 }
 
@@ -163,7 +196,11 @@ export function isWashRequiringService(serviceType?: string | null): boolean {
 }
 
 /** Check if an order or ops_process requires a washing machine cycle. */
-export function isWashDependent(task: OpsProcess | null, orders: any[] = []): boolean {
+export function isWashDependent(
+  task: OpsProcess | null,
+  orders: any[] = [],
+  orderById?: Map<string, any> | Record<string, any>
+): boolean {
   if (!task) return false;
   if (Array.isArray(task.steps) && task.steps.includes('getting_washed')) {
     return true;
@@ -176,7 +213,14 @@ export function isWashDependent(task: OpsProcess | null, orders: any[] = []): bo
   if (st) {
     return isWashRequiringService(st);
   }
-  const o = orders.find(x => x.id === task.orderId || x.id === task.id);
+  let o: any;
+  if (orderById instanceof Map) {
+    o = orderById.get(task.orderId) ?? orderById.get(task.id);
+  } else if (orderById) {
+    o = orderById[task.orderId] ?? orderById[task.id];
+  } else {
+    o = orders.find((x) => x.id === task.orderId || x.id === task.id);
+  }
   if (o) {
     const ost = String(o.serviceType || '').trim();
     if (ost) {
@@ -190,20 +234,6 @@ export function isWashDependent(task: OpsProcess | null, orders: any[] = []): bo
     }
   }
   return true;
-}
-
-/**
- * True if the helper is currently busy ONLY in interruptible hands-on stages
- * (`packaging` or `getting_ironed`), and NOT already doing `tagging` or loading a machine.
- */
-function isHelperOccupiedOnlyInInterruptibleStage(processes: OpsProcess[], uid: string): boolean {
-  const busyStages = processes
-    .filter(p => holdsBusyStage(p, uid))
-    .map(p => currentStep(p));
-  return (
-    busyStages.length > 0 &&
-    busyStages.every(step => step === 'packaging' || step === 'getting_ironed')
-  );
 }
 
 function getProcessTimestamp(p: OpsProcess): number {
@@ -246,20 +276,6 @@ export function isSupervisorPushedToMe(p: OpsProcess, uid: string): boolean {
   );
 }
 
-/**
- * `ops_staff.activeHelperTask` is only trusted while the claim/accept write hasn't
- * reached our snapshot yet. Once the process reflects reality (or a supervisor
- * reassigned it) the field is stale and must not keep the helper busy.
- */
-function isAcceptInFlight(processes: OpsProcess[], orders: any[], task: ActiveHelperTask | null): boolean {
-  if (!task) return false;
-  const forOrder = processes.filter(p => p.orderId === task.orderId);
-  if (forOrder.length === 0) {
-    return orders.some(o => o.id === task.orderId && o.status === 'pickup_completed'); // claim in flight
-  }
-  return forOrder.some(p => currentStep(p) === task.step && !p.stages[task.step]?.assignee);
-}
-
 // ─── Eligibility Check ─────────────────────────────────────────────────────────
 
 /**
@@ -298,15 +314,9 @@ export function isHelperEligible(
  * Given all processes, all orders, the helper's identity and state, and the store's
  * resource config, returns the single most critical task to show in the popup.
  *
- * Availability model:
- *   Accept → BUSY (loading) → Start machine → FREE (machine runs) → later Unload & Complete.
- *   Hands-on steps (tagging, ironing, packaging) keep the helper busy until completed.
- *
- * Rules:
- *   - Machine Priority: Washer and Dryer never sit idle.
- *   - Packaging Overflow: If > 3 packaging orders pending, 4th triggers instant assignment of oldest packaging order.
- *   - Machine Buffers: 2 pending orders per active washer, 2 per active iron station.
- *   - Ironing Priority: Priority 1 Samsul (+916369768237), Priority 2 Abdur (+917559105832), block New Helper (unless enabled in helperRules).
+ * Optimized to O(P + O) by indexing orders once, precomputing global machine/buffer
+ * counts and helper occupancy flags in a single pass, and precomputing sort keys
+ * (`washDependent` & timestamps) before sorting.
  */
 export function getTopEligibleTask(
   processes: OpsProcess[],
@@ -318,33 +328,136 @@ export function getTopEligibleTask(
   onShift = true,
   phone?: string | null,
   onBreak = false,
-  helperRules?: HelperAssignmentRules | null
+  helperRules?: HelperAssignmentRules | null,
+  orderById?: Record<string, any> | Map<string, any>
 ): OpsProcess | null {
-  // Ignore processes whose order is already finished/cancelled.
-  const live = processes.filter(p => !isOrderTerminal(orders.find(o => o.id === p.orderId)?.status));
-
   // ✅ SHIFT GATE: off-shift helpers must NEVER be woken (even by manual supervisor pushes)
   if (!onShift) return null;
 
+  // Build O(1) order lookup map once (or reuse caller-provided orderById index)
+  let orderLookup: Map<string, any> | Record<string, any>;
+  if (orderById) {
+    orderLookup = orderById;
+  } else {
+    const map = new Map<string, any>();
+    for (let i = 0; i < orders.length; i++) {
+      const o = orders[i];
+      if (o && o.id) map.set(o.id, o);
+    }
+    orderLookup = map;
+  }
+
+  const getOrder = (id: string): any =>
+    orderLookup instanceof Map ? orderLookup.get(id) : orderLookup[id];
+
+  // Single pass over processes: filter terminal orders, track claimedOrderIds,
+  // find supervisor/system pushes, compute running/pending machine counts,
+  // helper occupancy flags, pendingPackaging, and activeTask in-flight status.
+  const live: OpsProcess[] = [];
+  const claimedOrderIds = new Set<string>();
+  const runningCounts: Record<string, number> = {
+    getting_washed: 0,
+    getting_dried: 0,
+    getting_ironed: 0,
+  };
+  const pendingCounts: Record<string, number> = {
+    getting_washed: 0,
+    getting_dried: 0,
+    getting_ironed: 0,
+  };
+
+  let supPushed: OpsProcess | null = null;
+  let sysPushed: OpsProcess | null = null;
+  let busyStageCount = 0;
+  let allBusyInterruptible = true;
+  let activelyLoadingMachine = false;
+  let activeTaskMatchedLiveCount = 0;
+  let activeTaskUnassignedInLive = false;
+  const pendingPackaging: OpsProcess[] = [];
+
+  for (let i = 0; i < processes.length; i++) {
+    const p = processes[i];
+    claimedOrderIds.add(p.orderId);
+
+    const ord = getOrder(p.orderId);
+    if (isOrderTerminal(ord?.status)) continue;
+    live.push(p);
+
+    const cur = currentStep(p);
+    const s = cur ? p.stages[cur] : undefined;
+
+    // 0a. Supervisor push (highest precedence; surfaces even on break)
+    if (!supPushed && isSupervisorPushedToMe(p, uid)) {
+      supPushed = p;
+    }
+
+    // 0b. System-auto push (only checked if not on break)
+    if (
+      !onBreak &&
+      !sysPushed &&
+      isPushedToMe(p, uid) &&
+      (role === 'admin' || isHelperAllowedForStage(phone, cur || '', helperRules))
+    ) {
+      sysPushed = p;
+    }
+
+    // Machine running & pending counts (O(1) per process)
+    if (cur === 'getting_washed' || cur === 'getting_dried' || cur === 'getting_ironed') {
+      if (!s?.completedAt) {
+        pendingCounts[cur] += 1;
+        if (s?.startedAt) {
+          runningCounts[cur] += 1;
+        }
+      }
+    }
+
+    // Pending unassigned packaging orders (for Packaging Overflow Rule)
+    if (cur === 'packaging' && !s?.assignee && !s?.completedAt) {
+      pendingPackaging.push(p);
+    }
+
+    // Helper occupancy metrics
+    if (holdsBusyStage(p, uid)) {
+      busyStageCount += 1;
+      if (cur !== 'packaging' && cur !== 'getting_ironed') {
+        allBusyInterruptible = false;
+      }
+    }
+    if (!activelyLoadingMachine && cur && !isDone(p) && isMachineStep(cur) && s?.assignee === uid && !s?.completedAt && !s?.startedAt) {
+      activelyLoadingMachine = true;
+    }
+
+    // Track in-flight activeHelperTask reconciliation
+    if (activeTask && p.orderId === activeTask.orderId) {
+      activeTaskMatchedLiveCount += 1;
+      if (cur === activeTask.step && !p.stages[activeTask.step]?.assignee) {
+        activeTaskUnassignedInLive = true;
+      }
+    }
+  }
+
   // ── 0a. Human supervisor-assigned tasks ALWAYS surface while on shift (even on break) ──
-  const supPushed = live.find(p => isSupervisorPushedToMe(p, uid));
   if (supPushed) return { ...supPushed, isPushedToMe: true };
 
   // ✅ BREAK GATE: on-break helpers must NOT receive system_auto or pool offers
   if (onBreak) return null;
 
   // ── 0b. System-auto assigned tasks surface when helper is on shift, not on break, and allowed for the stage ──
-  const pushed = live.find(
-    p =>
-      isPushedToMe(p, uid) &&
-      (role === 'admin' || isHelperAllowedForStage(phone, currentStep(p) || '', helperRules))
+  if (sysPushed) return { ...sysPushed, isPushedToMe: true };
+
+  const helperBusy = busyStageCount > 0;
+  const helperOnlyInInterruptible = busyStageCount > 0 && allBusyInterruptible;
+  const acceptInFlight = Boolean(
+    activeTask &&
+      (activeTaskMatchedLiveCount === 0
+        ? getOrder(activeTask.orderId)?.status === 'pickup_completed'
+        : activeTaskUnassignedInLive)
   );
-  if (pushed) return { ...pushed, isPushedToMe: true };
 
   // ── Washer Capacity & Machine Buffer Metrics ──
   const maxWashers = resources.washers || 2;
-  const runningWashers = countRunningMachines(live, 'getting_washed');
-  const pendingWash = countPendingStageOrders(live, 'getting_washed');
+  const runningWashers = runningCounts.getting_washed;
+  const pendingWash = pendingCounts.getting_washed;
   const waitingToWash = Math.max(0, pendingWash - runningWashers);
   const isWasherStarving = runningWashers < maxWashers && waitingToWash === 0;
   const isWashBufferLow = waitingToWash < 2;
@@ -353,11 +466,12 @@ export function getTopEligibleTask(
   const canDoPackaging = role === 'admin' || isHelperAllowedForStage(phone, 'packaging', helperRules);
 
   // Check for unclaimed orders that need tagging
-  const claimedOrderIds = new Set(processes.map(p => p.orderId));
-  const unclaimedTaggingProcesses: OpsProcess[] = canDoTagging
-    ? orders
-        .filter(x => x.status === 'pickup_completed' && !claimedOrderIds.has(x.id))
-        .map(o => ({
+  const unclaimedTaggingProcesses: OpsProcess[] = [];
+  if (canDoTagging) {
+    for (let i = 0; i < orders.length; i++) {
+      const o = orders[i];
+      if (o && o.status === 'pickup_completed' && !claimedOrderIds.has(o.id)) {
+        unclaimedTaggingProcesses.push({
           id: o.id,
           orderId: o.id,
           userId: o.userId,
@@ -368,72 +482,104 @@ export function getTopEligibleTask(
           status: 'tagging',
           stages: {},
           garments: { labels: [], registered: [] },
-        }))
-    : [];
+        });
+      }
+    }
+  }
 
-  // ── 1. Filter eligible processes (with global machine capacity and buffer checks) ──
-  const eligible = live.filter(p => {
+  // Precompute per-step capacity booleans ONCE (O(1) lookup inside filter!)
+  const capacityByStep: Record<string, boolean> = {
+    getting_washed: checkCapacityFromCounts('getting_washed', runningCounts, pendingCounts, resources),
+    getting_dried: checkCapacityFromCounts('getting_dried', runningCounts, pendingCounts, resources),
+    getting_ironed: checkCapacityFromCounts('getting_ironed', runningCounts, pendingCounts, resources),
+  };
+
+  // ── 1. Filter eligible processes (O(P) total!) ──
+  const eligible: OpsProcess[] = [];
+  const unassignedTaggingProcesses: OpsProcess[] = [];
+
+  for (let i = 0; i < live.length; i++) {
+    const p = live[i];
     const cur = currentStep(p);
-    const atCapacity = !!cur && !p.stages[cur]?.startedAt && isMachineOrBufferAtCapacity(live, cur, resources);
-    return isHelperEligible(p, role, atCapacity, phone, helperRules);
-  });
+    const atCapacity = !!cur && !p.stages[cur]?.startedAt && Boolean(capacityByStep[cur]);
+    if (isHelperEligible(p, role, atCapacity, phone, helperRules)) {
+      eligible.push(p);
+      if (cur === 'tagging') {
+        unassignedTaggingProcesses.push(p);
+      }
+    }
+  }
 
-  const unassignedTaggingProcesses = eligible.filter(p => currentStep(p) === 'tagging');
   const allTaggingCandidates: OpsProcess[] = canDoTagging
     ? [...unassignedTaggingProcesses, ...unclaimedTaggingProcesses]
     : [];
-  const washFeedingTaggingTask = allTaggingCandidates.find(p => isWashDependent(p, orders)) || null;
+
+  let washFeedingTaggingTask: OpsProcess | null = null;
+  for (let i = 0; i < allTaggingCandidates.length; i++) {
+    if (isWashDependent(allTaggingCandidates[i], orders, orderLookup)) {
+      washFeedingTaggingTask = allTaggingCandidates[i];
+      break;
+    }
+  }
+
   const candidateTaggingTask: OpsProcess | null =
-    (isWasherStarving || isWashBufferLow)
+    isWasherStarving || isWashBufferLow
       ? (washFeedingTaggingTask || allTaggingCandidates[0] || null)
       : (allTaggingCandidates[0] || null);
-  const taggingFeedsWasher = !!candidateTaggingTask && isWashDependent(candidateTaggingTask, orders);
+  const taggingFeedsWasher =
+    !!candidateTaggingTask &&
+    (candidateTaggingTask === washFeedingTaggingTask ||
+      isWashDependent(candidateTaggingTask, orders, orderLookup));
 
   // ── RULE: Packaging Overflow Rule ──
-  // If > 3 packaging orders pending (i.e. 4 or more), 4th arrival triggers instant
-  // assignment of the 1st (oldest) packaging order to next available helper, looping continuously.
-  // CRITICAL: Must NOT trigger if washers are starving for wash-feeding tagging orders!
-  const pendingPackaging = live.filter(
-    p => currentStep(p) === 'packaging' && !p.stages.packaging?.assignee && !p.stages.packaging?.completedAt
-  );
-
   if (canDoPackaging && pendingPackaging.length > 3 && !(isWasherStarving && candidateTaggingTask && taggingFeedsWasher)) {
-    // Sort oldest first
-    pendingPackaging.sort((a, b) => getProcessTimestamp(a) - getProcessTimestamp(b));
-    const oldestPackaging = pendingPackaging[0];
-    if (!isHelperBusy(live, uid) && !isActivelyLoadingMachine(live, uid) && !isAcceptInFlight(live, orders, activeTask)) {
+    if (!helperBusy && !activelyLoadingMachine && !acceptInFlight) {
+      let oldestPackaging = pendingPackaging[0];
+      let oldestTs = getProcessTimestamp(oldestPackaging);
+      for (let i = 1; i < pendingPackaging.length; i++) {
+        const ts = getProcessTimestamp(pendingPackaging[i]);
+        if (ts < oldestTs) {
+          oldestTs = ts;
+          oldestPackaging = pendingPackaging[i];
+        }
+      }
       return oldestPackaging;
     }
   }
 
-  // Sort by priority: getting_dried (1) -> getting_washed (2) -> packaging (3) -> getting_ironed (4)...
-  // If washers are starving, wash-dependent tagging is promoted ahead of packaging and ironing!
+  // Precompute sort priority + timestamp ONCE per eligible process before sort (eliminates O(P log P * O))
+  const priorityMap = new Map<OpsProcess, number>();
+  const timestampMap = new Map<OpsProcess, number>();
+  for (let i = 0; i < eligible.length; i++) {
+    const p = eligible[i];
+    const cur = currentStep(p);
+    const prio =
+      cur === 'tagging' && isWasherStarving && isWashDependent(p, orders, orderLookup)
+        ? 2.5
+        : getStepPriority(cur);
+    priorityMap.set(p, prio);
+    timestampMap.set(p, getProcessTimestamp(p));
+  }
+
   eligible.sort((a, b) => {
-    const isTaggingA = currentStep(a) === 'tagging';
-    const isTaggingB = currentStep(b) === 'tagging';
-    const pA = (isTaggingA && isWasherStarving && isWashDependent(a, orders)) ? 2.5 : getStepPriority(currentStep(a));
-    const pB = (isTaggingB && isWasherStarving && isWashDependent(b, orders)) ? 2.5 : getStepPriority(currentStep(b));
+    const pA = priorityMap.get(a)!;
+    const pB = priorityMap.get(b)!;
     if (pA !== pB) return pA - pB;
-    // Tie-break: oldest first
-    return getProcessTimestamp(a) - getProcessTimestamp(b);
+    return timestampMap.get(a)! - timestampMap.get(b)!;
   });
 
   // ── Specialist Preference Ranking ──
-  // Abdul & Tahirul: Primary for Tagging and Packaging (Tier 1)
-  // Abdur: Secondary for Ironing (station 2) / Tagging & Packaging Tier 2
-  // Samsul: Primary for Ironing (station 1) / Tagging & Packaging Tier 3 fallback
   const normPhone = normalizePhone(phone);
-  const isAbdul = normPhone === normalizePhone(ABDUL_PHONE);
-  const isTahirul = normPhone === normalizePhone(TAHIRUL_PHONE);
+  const isAbdul = normPhone === NORM_ABDUL;
+  const isTahirul = normPhone === NORM_TAHIRUL;
   const isPrimaryFloor = isAbdul || isTahirul;
-  const isSamsul = normPhone === normalizePhone(SAMSUL_PHONE);
-  const isAbdur = normPhone === normalizePhone(ABDUR_PHONE);
+  const isSamsul = normPhone === NORM_SAMSUL;
+  const isAbdur = normPhone === NORM_ABDUR;
 
   // ── 2. Machine Priority: Washer & Dryer should NEVER remain empty! ──
-  // Surfaced to free helpers via full modal, or to hands-on helpers via non-intrusive floating banner.
-  const machineProcess = eligible.find(p => isMachineStep(currentStep(p)));
+  const machineProcess = eligible.find((p) => isMachineStep(currentStep(p)));
   if (machineProcess) {
-    if (!isActivelyLoadingMachine(live, uid) && !isAcceptInFlight(live, orders, activeTask)) {
+    if (!activelyLoadingMachine && !acceptInFlight) {
       return machineProcess;
     }
   }
@@ -443,24 +589,20 @@ export function getTopEligibleTask(
     isWasherStarving &&
     canDoTagging &&
     washFeedingTaggingTask &&
-    !isActivelyLoadingMachine(live, uid) &&
-    !isAcceptInFlight(live, orders, activeTask) &&
-    isHelperOccupiedOnlyInInterruptibleStage(live, uid)
+    !activelyLoadingMachine &&
+    !acceptInFlight &&
+    helperOnlyInInterruptible
   ) {
     return washFeedingTaggingTask;
   }
 
   // ── 3. Busy gate: hands-on work in progress for non-machine tasks ──
-  if (isHelperBusy(live, uid) || isAcceptInFlight(live, orders, activeTask)) return null;
+  if (helperBusy || acceptInFlight) return null;
 
   // ── 4. Task Routing & Drum-Buffer-Feed Rule ──
-  const ironProcess = eligible.find(p => currentStep(p) === 'getting_ironed');
-  const packagingProcess = eligible.find(p => currentStep(p) === 'packaging');
+  const ironProcess = eligible.find((p) => currentStep(p) === 'getting_ironed');
+  const packagingProcess = eligible.find((p) => currentStep(p) === 'packaging');
 
-  // WASHER FEEDING BUFFER RULE:
-  // If washers are starving (idle washer with no queued wash orders) OR wash buffer is low (< 2 ready),
-  // and there is an incoming wash-dependent tagging task, prioritize feeding the machines!
-  // Hierarchy: 1. Abdul & Tahirul (Primary) -> 2. Abdur (Secondary) -> 3. Samsul (Fallback)
   if (candidateTaggingTask && taggingFeedsWasher && (isWasherStarving || isWashBufferLow)) {
     if (isPrimaryFloor) {
       return candidateTaggingTask;
@@ -468,11 +610,9 @@ export function getTopEligibleTask(
     if (isAbdur) {
       return candidateTaggingTask;
     }
-    // Samsul: if no iron orders pending, OR if washer is completely starving (running < maxWashers & waiting == 0)
     if (isSamsul && (!ironProcess || isWasherStarving)) {
       return candidateTaggingTask;
     }
-    // Any other free helper
     if (!isSamsul) {
       return candidateTaggingTask;
     }

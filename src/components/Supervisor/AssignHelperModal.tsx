@@ -1,16 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { View, Text, TouchableOpacity, Modal, ActivityIndicator, FlatList } from 'react-native';
 import { X, UserPlus, CheckCircle2 } from 'lucide-react-native';
-import { db } from '../../config/firebase';
-import { collection, query, where, getDocs } from '../../config/firebase';
-
-interface StaffDoc {
-  uid: string;
-  name?: string;
-  phone: string;
-  role: string;
-  onShift?: boolean;
-}
+import { useStaffRosterStore } from '../../store/staffRosterStore';
 
 interface AssignHelperModalProps {
   visible: boolean;
@@ -22,39 +13,24 @@ interface AssignHelperModalProps {
 }
 
 export function AssignHelperModal({ visible, onClose, onAssign, onUnassign, processId, stepName }: AssignHelperModalProps) {
-  const [helpers, setHelpers] = useState<StaffDoc[]>([]);
-  const [loadingHelpers, setLoadingHelpers] = useState(false);
+  const rosterHelpers = useStaffRosterStore(s => s.roster.helpers);
+  const loadingHelpers = useStaffRosterStore(s => s.isLoading);
+  const initRoster = useStaffRosterStore(s => s.initialize);
   const [busy, setBusy] = useState(false);
   const [selectedHelper, setSelectedHelper] = useState<string | null>(null);
 
+  const helpers = useMemo(
+    () => rosterHelpers.filter(h => h.role === 'helper' || h.role === 'iron'),
+    [rosterHelpers]
+  );
+
   useEffect(() => {
     if (visible) {
-      loadHelpers();
+      initRoster();
     } else {
       setSelectedHelper(null);
     }
-  }, [visible]);
-
-  const loadHelpers = async () => {
-    setLoadingHelpers(true);
-    try {
-      const q = query(
-        collection(db, 'ops_staff'),
-        where('role', '==', 'helper'),
-        where('onShift', '==', true)
-      );
-      const snap = await getDocs(q);
-      const fetchedHelpers: StaffDoc[] = [];
-      snap.forEach(doc => {
-        fetchedHelpers.push({ ...doc.data(), uid: doc.id } as StaffDoc);
-      });
-      setHelpers(fetchedHelpers);
-    } catch (err) {
-      console.warn("Failed to fetch helpers", err);
-    } finally {
-      setLoadingHelpers(false);
-    }
-  };
+  }, [visible, initRoster]);
 
   const handleConfirm = async () => {
     if (!selectedHelper) return;

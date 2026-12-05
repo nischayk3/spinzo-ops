@@ -2,7 +2,46 @@ const { onDocumentCreated, onDocumentUpdated, onDocumentWritten } = require('fir
 const { onSchedule } = require('firebase-functions/v2/scheduler');
 const { onCall, onRequest } = require('firebase-functions/v2/https');
 const admin = require('firebase-admin');
-const { pickRider, pickupGuard, normalizePhone, isAwaitingPickup, taskTransition, opsStepsForOrder, isProductionStep, firstProductionStep, parseGarmentQr, generateLabels, stepsForServiceType, splitOrderIntoServices, SERVICE_LABELS, checkPaymentGate, IRONING_PRIORITY_PHONES, isIroningEligible, isHelperAllowedForStage, extractHelperRulesFromDoc, isWashRequiringService, getOccupiedMachines, selectHelperForStage, getTodayDateString, isDeliveryDueToday, isSlotDueForDispatch, isStaffAvailableForAutoAssign, isOrderEditable, applyExpressPricing, isMachineNudgeDue, isMachineUnloadNudgeDue, isHandsOnStageNudgeDue, washerChemicalNudgeDue, resolveToken, extractCleanTokens, extractCleanTokenNumber, formatTokenForHindiSpeech, buildHindiVoicePrompt } = require('./dispatch');
+let initializeFirestore = null;
+try {
+  ({ initializeFirestore } = require('firebase-admin/firestore'));
+} catch (_) {
+  initializeFirestore = null;
+}
+const { pickRider, pickupGuard, normalizePhone, isAwaitingPickup, taskTransition, opsStepsForOrder, isProductionStep, firstProductionStep, parseGarmentQr, generateLabels, stepsForServiceType, splitOrderIntoServices, SERVICE_LABELS, checkPaymentGate, IRONING_PRIORITY_PHONES, isIroningEligible, isHelperAllowedForStage, extractHelperRulesFromDoc, isWashRequiringService, getOccupiedMachines, selectHelperForStage, getTodayDateString, isDeliveryDueToday, isSlotDueForDispatch, isStaffAvailableForAutoAssign, isOrderEditable, applyExpressPricing, isMachineNudgeDue, isMachineUnloadNudgeDue, isHandsOnStageNudgeDue, washerChemicalNudgeDue, resolveToken, extractCleanTokens, extractCleanTokenNumber, formatTokenForHindiSpeech, buildHindiVoicePrompt, isOrderUpdateGpsOrTimestampOnly, classifyOpsProcessUpdate, needsPickupRiderOrderSync, needsDeliveryRiderOrderSync, extractBearerToken, isAuthorizedAdminOrSupervisor, generateBundleLabels } = require('./dispatch');
+
+// Shared Cloud Run Gen 2 option presets:
+// - concurrency > 1 (e.g. 80) REQUIRES cpu >= 1.
+// - cpu: 0.25 triggers/crons MUST set concurrency: 1.
+const LEGACY_CALLABLE_OPTS = {
+  region: 'us-central1',
+  cpu: 1,
+  memory: '256MiB',
+  concurrency: 80,
+  cors: true,
+  invoker: 'public',
+};
+
+const ASIA_CALLABLE_OPTS = {
+  region: 'asia-south1',
+  cpu: 1,
+  memory: '256MiB',
+  concurrency: 80,
+  cors: true,
+  invoker: 'public',
+};
+
+const ASIA_HOT_CALLABLE_OPTS = {
+  ...ASIA_CALLABLE_OPTS,
+  minInstances: 1,
+};
+
+const ASIA_TRIGGER_OPTS = {
+  region: 'asia-south1',
+  cpu: 0.25,
+  memory: '256MiB',
+  concurrency: 1,
+};
 
 // Which steps a role may claim/start. Supervisors/admins bypass.
 // Consults dynamic config/helperAssignmentRules when provided; falls back to default eligibility.
@@ -15,9 +54,20 @@ function stageRoleGate(step, role, phone, helperRules = null) {
   return step !== 'getting_ironed';
 }
 
-admin.initializeApp();
-const db = admin.firestore();
-db.settings({ ignoreUndefinedProperties: true });
+const app = admin.initializeApp();
+let db;
+if (typeof initializeFirestore === 'function') {
+  try {
+    db = initializeFirestore(app, { preferRest: true, ignoreUndefinedProperties: true });
+  } catch (initErr) {
+    console.warn('[init] initializeFirestore(preferRest) failed, falling back to admin.firestore():', initErr?.message || initErr);
+    db = admin.firestore();
+    db.settings({ ignoreUndefinedProperties: true });
+  }
+} else {
+  db = admin.firestore();
+  db.settings({ ignoreUndefinedProperties: true });
+}
 const TS = () => admin.firestore.FieldValue.serverTimestamp();
 
 async function loadHelperAssignmentRules() {
@@ -365,60 +415,88 @@ async function sendFCMStageNudge({
   }
 }
 
-async function selectRider(orderGeo = null) {
-  // Authorized rider phones from the roster.
-  let rosterPhones = {};
-  const rosterSnap = await db.doc('config/opsStaff').get();
-  if (rosterSnap.exists && rosterSnap.data().phones) rosterPhones = rosterSnap.data().phones;
+async function selectRider(orderGeo = null, preloaded = null) {
+  // Authorized rider phones from the roster + on-shift riders (fetched in parallel unless preloaded).
+  let rosterPhones = preloaded && preloaded.rosterPhones ? preloaded.rosterPhones : null;
+  let candidates = [];
 
-  // On-shift riders: query by role (single-field), filter onShift in code.
-  const riders = await db.collection('ops_staff').where('role', '==', 'rider').get();
-  const candidates = [];
-  for (const doc of riders.docs) {
-    const d = doc.data();
-    if (!isStaffAvailableForAutoAssign(d)) continue;
-    candidates.push({
-      uid: doc.id,
+  if (preloaded && Array.isArray(preloaded.onShiftRiders)) {
+    if (!rosterPhones) {
+      const rosterSnap = await db.doc('config/opsStaff').get();
+      rosterPhones = rosterSnap.exists && rosterSnap.data().phones ? rosterSnap.data().phones : {};
+    }
+    candidates = preloaded.onShiftRiders.map((d) => ({
+      uid: d.uid,
       phone: d.phone || '',
       onShift: d.onShift === true,
       onBreak: d.onBreak === true,
       attendanceStatus: d.attendanceStatus || 'working',
-      shiftStartAt: d.shiftStartAt && typeof d.shiftStartAt.toMillis === 'function' ? d.shiftStartAt.toMillis() : 0,
+      shiftStartAt: d.shiftStartAt && typeof d.shiftStartAt.toMillis === 'function' ? d.shiftStartAt.toMillis() : (typeof d.shiftStartAt === 'number' ? d.shiftStartAt : 0),
       lastLocation: d.lastLocation || null,
       location: d.location || null,
-    });
+    }));
+  } else {
+    const [rosterSnap, riders] = await Promise.all([
+      rosterPhones ? Promise.resolve(null) : db.doc('config/opsStaff').get(),
+      db.collection('ops_staff').where('role', '==', 'rider').get(),
+    ]);
+    if (!rosterPhones) {
+      rosterPhones = rosterSnap && rosterSnap.exists && rosterSnap.data().phones ? rosterSnap.data().phones : {};
+    }
+    for (const doc of riders.docs) {
+      const d = doc.data();
+      if (!isStaffAvailableForAutoAssign(d)) continue;
+      candidates.push({
+        uid: doc.id,
+        phone: d.phone || '',
+        onShift: d.onShift === true,
+        onBreak: d.onBreak === true,
+        attendanceStatus: d.attendanceStatus || 'working',
+        shiftStartAt: d.shiftStartAt && typeof d.shiftStartAt.toMillis === 'function' ? d.shiftStartAt.toMillis() : 0,
+        lastLocation: d.lastLocation || null,
+        location: d.location || null,
+      });
+    }
   }
   if (candidates.length === 0) return null;
 
-  // Pending task count + active stop coordinates per candidate (single-field queries, filter status in code).
+  // Bounded active-only queries using composite indexes (assignee ASC, status ASC), parallelized across candidates.
   const taskCounts = {};
   const riderStopCoords = {};
-  for (const c of candidates) {
-    const [pickupTasks, deliveryTasks] = await Promise.all([
-      db.collection('ops_tasks').where('assignee', '==', c.uid).get(),
-      db.collection('ops_delivery_tasks').where('assignee', '==', c.uid).get(),
-    ]);
-    let pending = 0;
-    const coords = [];
-    pickupTasks.forEach((t) => {
-      const td = t.data();
-      if (td.status === 'pending') {
-        pending += 1;
-        const geo = extractGeoFromOrder(td);
-        if (geo) coords.push(geo);
-      }
-    });
-    deliveryTasks.forEach((t) => {
-      const td = t.data();
-      if (td.status === 'pending' || td.status === 'assigned' || td.status === 'out_for_delivery') {
-        pending += 1;
-        const geo = extractGeoFromOrder(td);
-        if (geo) coords.push(geo);
-      }
-    });
-    taskCounts[c.uid] = pending;
-    riderStopCoords[c.uid] = coords;
-  }
+  await Promise.all(
+    candidates.map(async (c) => {
+      const [pickupTasks, deliveryTasks] = await Promise.all([
+        db.collection('ops_tasks')
+          .where('assignee', '==', c.uid)
+          .where('status', 'in', ['pending', 'assigned', 'in_transit_to_store'])
+          .get(),
+        db.collection('ops_delivery_tasks')
+          .where('assignee', '==', c.uid)
+          .where('status', 'in', ['pending', 'assigned', 'out_for_delivery'])
+          .get(),
+      ]);
+      let pending = 0;
+      const coords = [];
+      pickupTasks.forEach((t) => {
+        const td = t.data();
+        if (td.status === 'pending' || td.status === 'assigned') {
+          pending += 1;
+          const geo = extractGeoFromOrder(td);
+          if (geo) coords.push(geo);
+        }
+      });
+      deliveryTasks.forEach((t) => {
+        const td = t.data();
+        if (td.status === 'pending' || td.status === 'assigned' || td.status === 'out_for_delivery') {
+          pending += 1;
+          const geo = extractGeoFromOrder(td);
+          if (geo) coords.push(geo);
+        }
+      });
+      taskCounts[c.uid] = pending;
+      riderStopCoords[c.uid] = coords;
+    })
+  );
 
   return pickRider(candidates, taskCounts, rosterPhones, orderGeo, riderStopCoords);
 }
@@ -456,7 +534,7 @@ function taskPayload(orderId, order, assignee, userId, vendorId) {
 }
 
 // Fires once per order (triggers only watch the user path, not the vendor mirror).
-exports.autoAssignRider = onDocumentCreated('users/{userId}/orders/{orderId}', async (event) => {
+exports.autoAssignRider = onDocumentCreated({ document: 'users/{userId}/orders/{orderId}', ...ASIA_TRIGGER_OPTS }, async (event) => {
   if (!event.data) return; // doc deleted before delivery
   const orderId = event.params.orderId;
   const order = event.data.data();
@@ -546,7 +624,7 @@ exports.autoAssignRider = onDocumentCreated('users/{userId}/orders/{orderId}', a
 });
 
 // When a rider goes on shift, claim any parked orders.
-exports.onShiftCatchUp = onDocumentUpdated('ops_staff/{staffId}', async (event) => {
+exports.onShiftCatchUp = onDocumentUpdated({ document: 'ops_staff/{staffId}', ...ASIA_TRIGGER_OPTS }, async (event) => {
   if (!event.data) return; // doc deleted before delivery
   const before = event.data.before.data();
   const after = event.data.after.data();
@@ -773,7 +851,7 @@ exports.onShiftCatchUp = onDocumentUpdated('ops_staff/{staffId}', async (event) 
 // Max failed OTP attempts per order before verification is locked.
 const MAX_OTP_ATTEMPTS = 5;
 
-exports.opsStatusSync = onCall({ cors: true, invoker: 'public' }, async (request) => {
+async function handleOpsStatusSync(request) {
   // --- Auth: must be a logged-in ops staff phone user with role rider or supervisor.
   const auth = request.auth;
   if (!auth) return { ok: false, error: 'unauthorized' };
@@ -805,19 +883,21 @@ exports.opsStatusSync = onCall({ cors: true, invoker: 'public' }, async (request
     const candidateIds = Array.from(new Set([rawId, cleanId, taskId].filter(Boolean)));
     const collections = isDelivery ? ['ops_delivery_tasks', 'ops_tasks'] : ['ops_tasks', 'ops_delivery_tasks'];
 
-    let targetDocRef = null;
-    let targetTask = null;
-
+    const candidateRefs = [];
     for (const coll of collections) {
       for (const id of candidateIds) {
-        const snap = await db.doc(`${coll}/${id}`).get();
-        if (snap.exists) {
-          targetDocRef = db.doc(`${coll}/${id}`);
-          targetTask = snap.data();
-          break;
-        }
+        candidateRefs.push(db.doc(`${coll}/${id}`));
       }
-      if (targetDocRef) break;
+    }
+    const candidateSnaps = await Promise.all(candidateRefs.map((ref) => ref.get()));
+    let targetDocRef = null;
+    let targetTask = null;
+    for (let i = 0; i < candidateSnaps.length; i++) {
+      if (candidateSnaps[i].exists) {
+        targetDocRef = candidateRefs[i];
+        targetTask = candidateSnaps[i].data();
+        break;
+      }
     }
 
     if (!targetDocRef || !targetTask) return { ok: false, error: 'not_found' };
@@ -929,11 +1009,6 @@ exports.opsStatusSync = onCall({ cors: true, invoker: 'public' }, async (request
 
     const userId = task && task.userId;
     if (!userId) return { ok: false, error: 'not_found' };
-    const orderSnap = await db.doc(`users/${userId}/orders/${orderId}`).get();
-    if (!orderSnap.exists) return { ok: false, error: 'not_found' };
-    const order = orderSnap.data();
-
-    const vendorId = order.vendorId || (task && task.vendorId) || 'default';
     const now = admin.firestore.Timestamp.now();
 
     try {
@@ -951,10 +1026,11 @@ exports.opsStatusSync = onCall({ cors: true, invoker: 'public' }, async (request
           return { ok: false, error: 'invalid_otp' };
         }
 
+        const vendorId = current.vendorId || (task && task.vendorId) || 'default';
         const updateData = { status: 'pickup_completed', updatedAt: now };
-        tx.update(db.doc(`users/${userId}/orders/${orderId}`), updateData);
+        tx.update(orderRef, updateData);
         tx.set(db.doc(`vendors/${vendorId}/orders/${orderId}`), updateData, { merge: true });
-        
+
         if (task) {
           tx.update(db.doc(`ops_tasks/${orderId}`), {
             status: 'picked_up',
@@ -964,14 +1040,7 @@ exports.opsStatusSync = onCall({ cors: true, invoker: 'public' }, async (request
         return { ok: true };
       });
 
-      if (result.ok && !result.alreadyDone) {
-        try {
-          await autoAssignTaggingOnPickup(orderId, { ...order, status: 'pickup_completed' }, userId, vendorId);
-        } catch (autoErr) {
-          console.error(`[opsStatusSync] autoAssignTaggingOnPickup failed for ${orderId}:`, autoErr);
-        }
-      }
-
+      // Note: syncTaskFromOrder handles autoAssignTaggingOnPickup asynchronously when status -> 'pickup_completed'.
       return result;
     } catch (err) {
       console.error('opsStatusSync verifyStoreOTP failed', err);
@@ -988,11 +1057,6 @@ exports.opsStatusSync = onCall({ cors: true, invoker: 'public' }, async (request
   // Admin SDK rejects for bare ids.
   const userId = task && task.userId;
   if (!userId) return { ok: false, error: 'not_found' };
-  const orderSnap = await db.doc(`users/${userId}/orders/${orderId}`).get();
-  if (!orderSnap.exists) return { ok: false, error: 'not_found' };
-  const order = orderSnap.data();
-
-  const vendorId = order.vendorId || (task && task.vendorId) || 'default';
   const now = admin.firestore.Timestamp.now();
 
   // --- Transaction: re-read + status guard + OTP re-verify + dual write + task flip.
@@ -1002,6 +1066,7 @@ exports.opsStatusSync = onCall({ cors: true, invoker: 'public' }, async (request
       const snap = await tx.get(orderRef);
       if (!snap.exists) return { ok: false, error: 'not_found' };
       const current = snap.data();
+      const vendorId = current.vendorId || (task && task.vendorId) || 'default';
 
       const guard = pickupGuard(current.status);
       if (guard === 'alreadyDone') return { ok: true, alreadyDone: true };
@@ -1049,7 +1114,7 @@ exports.opsStatusSync = onCall({ cors: true, invoker: 'public' }, async (request
         updateData.tokens = enriched;
       }
 
-      tx.update(db.doc(`users/${userId}/orders/${orderId}`), updateData);
+      tx.update(orderRef, updateData);
       tx.set(db.doc(`vendors/${vendorId}/orders/${orderId}`), updateData, { merge: true });
       if (task) {
         const taskUpdate = {
@@ -1068,7 +1133,10 @@ exports.opsStatusSync = onCall({ cors: true, invoker: 'public' }, async (request
     console.error('opsStatusSync failed', err);
     return { ok: false, error: 'server_error' };
   }
-});
+}
+
+exports.opsStatusSync = onCall(LEGACY_CALLABLE_OPTS, handleOpsStatusSync);
+exports.opsStatusSyncAsia = onCall(ASIA_CALLABLE_OPTS, handleOpsStatusSync);
 
 /**
  * Aggregate garments, bundles, packaging media, stageTimings, and per-load loadTimings
@@ -1468,6 +1536,62 @@ async function autoAssignTaggingOnPickup(orderId, order, userId, vendorId) {
   }
 }
 
+const ACTIVE_OPS_STAGES = ['tagging', 'getting_washed', 'getting_dried', 'getting_ironed', 'packaging'];
+
+/**
+ * Single-fetch shared snapshot for cron ticks, `onOpsProcessUpdated`, and `drainWaitingOpsQueues`.
+ * Returns `null` immediately when zero staff are on shift (1 read/min overnight).
+ */
+async function loadSharedOpsContext({ includeProcesses = true } = {}) {
+  const onShiftSnap = await db.collection('ops_staff').where('onShift', '==', true).get();
+  if (onShiftSnap.empty) return null;
+
+  const staffMap = new Map();
+  const onShiftHelpers = [];
+  const onShiftRiders = [];
+  const onShiftSupervisors = [];
+
+  onShiftSnap.forEach((sDoc) => {
+    const sd = sDoc.data();
+    staffMap.set(sDoc.id, sd);
+    if ((sd.role === 'helper' || sd.role === 'iron') && isStaffAvailableForAutoAssign(sd)) {
+      onShiftHelpers.push({ uid: sDoc.id, ...sd });
+    } else if (sd.role === 'rider' && isStaffAvailableForAutoAssign(sd)) {
+      onShiftRiders.push({ uid: sDoc.id, ...sd });
+    } else if ((sd.role === 'supervisor' || sd.role === 'admin') && isStaffAvailableForAutoAssign(sd)) {
+      onShiftSupervisors.push({ uid: sDoc.id, ...sd });
+    }
+  });
+
+  let resources = { washers: 2, dryers: 2, ironingStations: 2 };
+  let helperRules = null;
+  let liveProcesses = [];
+
+  if (includeProcesses && onShiftHelpers.length > 0) {
+    const [resSnap, activeSnap, rules] = await Promise.all([
+      db.doc('config/storeResources').get(),
+      db.collection('ops_process')
+        .where('status', 'in', ACTIVE_OPS_STAGES)
+        .get(),
+      loadHelperAssignmentRules(),
+    ]);
+    if (resSnap.exists) resources = resSnap.data();
+    helperRules = rules;
+    activeSnap.forEach((d) => liveProcesses.push({ id: d.id, ...d.data() }));
+  }
+
+  return {
+    staffMap,
+    onShiftHelpers,
+    onShiftRiders,
+    onShiftSupervisors,
+    resources,
+    helperRules,
+    liveProcesses,
+    cleanedStaleTasks: false,
+  };
+}
+
 /**
  * Auto-assign an ops_process stage to an eligible on-shift helper based on store preferences.
  * - Tagging: Tier 1 Abdul & Tahirul (Primary, least-loaded) -> Tier 2 Abdur -> Tier 3 Samsul (if no iron)
@@ -1475,15 +1599,26 @@ async function autoAssignTaggingOnPickup(orderId, order, userId, vendorId) {
  * - Drying: Any free helper / previousAssignee (requires available dryer) + sets machineName ('Dryer 1' / 'Dryer 2')
  * - Ironing: Samsul (Station 1) -> Abdur / Abdul (Station 2) parallel (Tahirul blocked)
  * - Packaging: Tier 1 Abdul & Tahirul (Primary, least-loaded) -> Tier 2 Abdur -> Tier 3 Samsul (if no iron)
+ *
+ * When `options.sharedContext` is passed, reuses pre-fetched `{ liveProcesses, onShiftHelpers, resources, helperRules }`
+ * with ZERO Firestore reads on queued/failed tiers and updates in-memory state on assignment.
  */
 async function autoAssignStage(processId, targetStage, options = {}, helperRulesOverride = undefined) {
   try {
     if (!processId || !targetStage || targetStage === 'done') return { ok: false };
 
+    const sharedContext = options.sharedContext || null;
     const procRef = db.doc(`ops_process/${processId}`);
-    const procSnap = await procRef.get();
-    if (!procSnap.exists) return { ok: false, error: 'process_not_found' };
-    const pData = procSnap.data();
+
+    let pData = null;
+    if (sharedContext && Array.isArray(sharedContext.liveProcesses)) {
+      pData = sharedContext.liveProcesses.find((p) => p.id === processId) || null;
+    }
+    if (!pData) {
+      const procSnap = await procRef.get();
+      if (!procSnap.exists) return { ok: false, error: 'process_not_found' };
+      pData = procSnap.data();
+    }
 
     // If stage already has an assignee, do not overwrite
     if (pData.stages?.[targetStage]?.assignee) {
@@ -1492,69 +1627,91 @@ async function autoAssignStage(processId, targetStage, options = {}, helperRules
 
     // If supervisor explicitly put this order in queue (unassigned), do not auto-assign unless force flag is passed
     if (pData.stages?.[targetStage]?.heldInQueue && !options.force) {
-      console.log(`[AutoAssignStage] ${processId} (${targetStage}) is explicitly held in queue by supervisor. Skipping.`);
+      if (!options.quiet) {
+        console.log(`[AutoAssignStage] ${processId} (${targetStage}) is explicitly held in queue by supervisor. Skipping.`);
+      }
       return { ok: false, error: 'held_in_queue', shouldQueue: true };
     }
 
-    // 1. Fetch store resources
-    const resSnap = await db.doc('config/storeResources').get();
-    const resources = resSnap.exists ? resSnap.data() : { washers: 2, dryers: 2, ironingStations: 2 };
+    // 1-3. Reuse sharedContext if provided, else fetch storeResources, onShiftHelpers, and liveProcesses in parallel.
+    let resources;
+    let onShiftHelpers;
+    let liveProcesses;
+    let helperRules;
 
-    // 2. Fetch on-shift helpers & iron specialists
-    const staffSnap = await db.collection('ops_staff')
-      .where('onShift', '==', true)
-      .get();
-    const onShiftHelpers = [];
-    staffSnap.forEach(d => {
-      const data = d.data();
-      if ((data.role === 'helper' || data.role === 'iron') && isStaffAvailableForAutoAssign(data)) {
-        onShiftHelpers.push({ uid: d.id, ...data });
-      }
-    });
+    if (sharedContext) {
+      resources = sharedContext.resources || { washers: 2, dryers: 2, ironingStations: 2 };
+      onShiftHelpers = sharedContext.onShiftHelpers || [];
+      liveProcesses = sharedContext.liveProcesses || [];
+      helperRules =
+        helperRulesOverride !== undefined
+          ? helperRulesOverride
+          : options.helperRules !== undefined
+            ? options.helperRules
+            : sharedContext.helperRules;
+    } else {
+      const [resSnap, staffSnap, liveSnap, fetchedRules] = await Promise.all([
+        db.doc('config/storeResources').get(),
+        db.collection('ops_staff').where('onShift', '==', true).get(),
+        db.collection('ops_process').where('status', 'in', ACTIVE_OPS_STAGES).get(),
+        helperRulesOverride !== undefined
+          ? Promise.resolve(helperRulesOverride)
+          : options.helperRules !== undefined
+            ? Promise.resolve(options.helperRules)
+            : loadHelperAssignmentRules(),
+      ]);
+      resources = resSnap.exists ? resSnap.data() : { washers: 2, dryers: 2, ironingStations: 2 };
+      onShiftHelpers = [];
+      staffSnap.forEach((d) => {
+        const data = d.data();
+        if ((data.role === 'helper' || data.role === 'iron') && isStaffAvailableForAutoAssign(data)) {
+          onShiftHelpers.push({ uid: d.id, ...data });
+        }
+      });
+      liveProcesses = [];
+      liveSnap.forEach((d) => liveProcesses.push({ id: d.id, ...d.data() }));
+      helperRules = fetchedRules;
+    }
 
     if (onShiftHelpers.length === 0) {
-      console.log(`[AutoAssignStage] No helpers on shift for ${processId} (${targetStage})`);
+      if (!options.quiet) {
+        console.log(`[AutoAssignStage] No helpers on shift for ${processId} (${targetStage})`);
+      }
       return { ok: false, error: 'no_helpers_on_shift' };
     }
 
-    // 3. Fetch all active live processes to determine running machines and hands-on busyness
-    const liveSnap = await db.collection('ops_process')
-      .where('status', 'in', ['tagging', 'getting_washed', 'getting_dried', 'getting_ironed', 'packaging'])
-      .get();
-    const liveProcesses = [];
-    liveSnap.forEach(d => liveProcesses.push({ id: d.id, ...d.data() }));
-
-    // Self-healing: identify which staff are actually assigned to active uncompleted stages
-    const trulyActiveStaffUids = new Set();
-    liveProcesses.forEach(p => {
-      const cur = p.steps ? p.steps[p.currentIndex] : p.status;
-      if (!cur || p.status === 'done' || p.status === 'cancelled') return;
-      const stg = p.stages && p.stages[cur];
-      if (stg && stg.assignee && !stg.completedAt) {
-        trulyActiveStaffUids.add(stg.assignee);
-      }
-    });
-
-    for (const h of onShiftHelpers) {
-      if (h.activeHelperTask && !trulyActiveStaffUids.has(h.uid)) {
-        try {
-          await db.doc(`ops_staff/${h.uid}`).update({
-            activeHelperTask: admin.firestore.FieldValue.delete()
-          });
-          h.activeHelperTask = null;
-        } catch (cleanupErr) {
-          console.warn(`[AutoAssignStage] Stale task cleanup failed for ${h.uid}:`, cleanupErr);
+    // Self-healing: clear stale activeHelperTask at most once per sharedContext
+    if (!sharedContext || !sharedContext.cleanedStaleTasks) {
+      if (sharedContext) sharedContext.cleanedStaleTasks = true;
+      const trulyActiveStaffUids = new Set();
+      liveProcesses.forEach((p) => {
+        const cur = p.steps ? p.steps[p.currentIndex] : p.status;
+        if (!cur || p.status === 'done' || p.status === 'cancelled') return;
+        const stg = p.stages && p.stages[cur];
+        if (stg && stg.assignee && !stg.completedAt) {
+          trulyActiveStaffUids.add(stg.assignee);
         }
+      });
+
+      const staleCleanupPromises = [];
+      for (const h of onShiftHelpers) {
+        if (h.activeHelperTask && !trulyActiveStaffUids.has(h.uid)) {
+          h.activeHelperTask = null;
+          staleCleanupPromises.push(
+            db.doc(`ops_staff/${h.uid}`).update({
+              activeHelperTask: admin.firestore.FieldValue.delete()
+            }).catch((cleanupErr) => {
+              console.warn(`[AutoAssignStage] Stale task cleanup failed for ${h.uid}:`, cleanupErr);
+            })
+          );
+        }
+      }
+      if (staleCleanupPromises.length > 0) {
+        await Promise.all(staleCleanupPromises);
       }
     }
 
     // 4. Select helper using pure dispatch rules + dynamic config/helperAssignmentRules
-    const helperRules =
-      helperRulesOverride !== undefined
-        ? helperRulesOverride
-        : options.helperRules !== undefined
-          ? options.helperRules
-          : await loadHelperAssignmentRules();
     const effectiveOptions = {
       ...options,
       serviceType: options.serviceType || pData.serviceType || null,
@@ -1562,8 +1719,27 @@ async function autoAssignStage(processId, targetStage, options = {}, helperRules
     };
     const decision = selectHelperForStage(targetStage, onShiftHelpers, liveProcesses, resources, effectiveOptions, helperRules);
     if (!decision.ok || !decision.helper) {
-      console.log(`[AutoAssignStage] Could not auto-assign ${processId} (${targetStage}): ${decision.error || 'queued'}`);
+      if (!options.quiet) {
+        console.log(`[AutoAssignStage] Could not auto-assign ${processId} (${targetStage}): ${decision.error || 'queued'}`);
+      }
       return decision;
+    }
+
+    // Re-verify freshness right before writing when operating from sharedContext to avoid clobbering concurrent claims
+    if (sharedContext) {
+      const freshSnap = await procRef.get();
+      if (!freshSnap.exists) return { ok: false, error: 'process_not_found' };
+      const freshData = freshSnap.data();
+      if (freshData.status !== targetStage) {
+        return { ok: false, error: 'stage_progressed' };
+      }
+      if (freshData.stages?.[targetStage]?.assignee) {
+        return { ok: true, alreadyAssigned: true, assignee: freshData.stages[targetStage].assignee };
+      }
+      if (freshData.stages?.[targetStage]?.heldInQueue && !options.force) {
+        return { ok: false, error: 'held_in_queue', shouldQueue: true };
+      }
+      pData = freshData;
     }
 
     const selectedHelper = decision.helper;
@@ -1592,6 +1768,33 @@ async function autoAssignStage(processId, targetStage, options = {}, helperRules
     }
 
     await batch.commit();
+
+    // Keep sharedContext in-memory snapshot consistent for subsequent loop iterations & nudges
+    if (sharedContext) {
+      const inMemProc = sharedContext.liveProcesses.find((p) => p.id === processId);
+      if (inMemProc) {
+        inMemProc.stages = {
+          ...(inMemProc.stages || {}),
+          [targetStage]: {
+            ...(inMemProc.stages?.[targetStage] || {}),
+            assignee: selectedHelper.uid,
+            assigneeName: selectedHelper.name || '',
+            assignedAt: Date.now(),
+            assignedBy: 'system_auto',
+            ...(machineName ? { machineName } : {}),
+          },
+        };
+        delete inMemProc.stages[targetStage].heldInQueue;
+      }
+      if (!decision.isMicroTask && !decision.isStarvationOverride) {
+        selectedHelper.activeHelperTask = { orderId: pData.orderId || processId, step: targetStage };
+        const staffEntry = sharedContext.staffMap && sharedContext.staffMap.get(selectedHelper.uid);
+        if (staffEntry) {
+          staffEntry.activeHelperTask = selectedHelper.activeHelperTask;
+        }
+      }
+    }
+
     console.log(`[AutoAssignStage] Auto-assigned ${processId} (${targetStage}) to ${selectedHelper.name}${machineName ? ` on ${machineName}` : ''}`);
 
     const tokInfo = await resolveProcessTokenFallback(pData);
@@ -1614,33 +1817,23 @@ async function autoAssignStage(processId, targetStage, options = {}, helperRules
 }
 
 /**
- * Drain waiting unassigned ops queues.
- * For automatic background cron (scheduleDrainWaitingQueues), we ONLY drain machines
- * ('getting_washed', 'getting_dried') to ensure washers and dryers never sit idle.
- * Manual floor stages ('packaging', 'tagging', 'getting_ironed') are never forcefully
- * dispatched by cron unless explicitly triggered by supervisor action.
+ * Drain waiting unassigned ops queues using a single pre-fetched shared snapshot
+ * (zero redundant ops_process / ops_staff / config reads inside the loop).
  */
 async function drainWaitingOpsQueues(stageList = null, options = {}) {
   try {
-    const defaultStages = ['getting_washed', 'getting_dried', 'tagging', 'getting_ironed', 'packaging'];
-    const targetStages = Array.isArray(stageList) && stageList.length > 0 ? stageList : defaultStages;
+    const targetStages = Array.isArray(stageList) && stageList.length > 0 ? stageList : ACTIVE_OPS_STAGES;
     const allowedStages = new Set(targetStages);
 
-    const [resSnap, activeSnap, helperRules] = await Promise.all([
-      db.doc('config/storeResources').get(),
-      db.collection('ops_process')
-        .where('status', 'in', defaultStages)
-        .get(),
-      loadHelperAssignmentRules(),
-    ]);
+    const sharedContext = options.sharedContext || await loadSharedOpsContext({ includeProcesses: true });
+    if (!sharedContext || sharedContext.onShiftHelpers.length === 0) return;
 
-    if (activeSnap.empty) return;
+    const allActiveProcs = sharedContext.liveProcesses || [];
+    if (allActiveProcs.length === 0) return;
 
-    const resources = resSnap.exists ? resSnap.data() : { washers: 2, dryers: 2, ironingStations: 2 };
+    const resources = sharedContext.resources || { washers: 2, dryers: 2, ironingStations: 2 };
     const maxWashers = resources.washers || 2;
-
-    const allActiveProcs = [];
-    activeSnap.forEach((d) => allActiveProcs.push({ id: d.id, ...d.data() }));
+    const helperRules = sharedContext.helperRules;
 
     const occupiedWashers = getOccupiedMachines('getting_washed', allActiveProcs);
     const hasEmptyWasher = occupiedWashers.length < maxWashers;
@@ -1705,6 +1898,7 @@ async function drainWaitingOpsQueues(stageList = null, options = {}) {
         {
           ...options,
           serviceType: item.serviceType,
+          sharedContext,
         },
         helperRules
       );
@@ -1720,22 +1914,42 @@ async function drainWaitingOpsQueues(stageList = null, options = {}) {
 
 /**
  * Automatically drains scheduled/parked pickup and delivery tasks as soon as their
- * time slot enters the 75-minute advance dispatch window.
- * - Auto-assigns on-shift riders
- * - Moves pickups from ops_queue to ops_tasks
- * - Transitions deliveries from status 'scheduled' to 'assigned'
- * - Fires FCM push notifications to the assigned riders
+ * time slot enters the advance dispatch window.
+ * Checks `isSlotDueForDispatch()` BEFORE reading `users/{uid}/orders/{id}` so future-dated
+ * orders incur zero order reads per minute.
  */
-async function drainScheduledRiderTasks() {
+async function drainScheduledRiderTasks(sharedContext = null) {
   try {
+    if (sharedContext && Array.isArray(sharedContext.onShiftRiders) && sharedContext.onShiftRiders.length === 0) {
+      return; // No riders on shift -> skip queue/delivery scans
+    }
+
+    const preloadedRiders = sharedContext ? { onShiftRiders: sharedContext.onShiftRiders } : null;
+
     // 1. DRAIN DUE PICKUPS FROM ops_queue
-    const queueSnap = await db.collection('ops_queue').limit(50).get();
+    const [queueSnap, pendingDelSnap] = await Promise.all([
+      db.collection('ops_queue').limit(50).get(),
+      db.collection('ops_delivery_tasks')
+        .where('status', 'in', ['pending', 'scheduled'])
+        .limit(50)
+        .get(),
+    ]);
+
     for (const entry of queueSnap.docs) {
       const data = entry.data();
       const orderId = entry.id;
       if (data.manualHold === true || data.status === 'manual_hold') continue;
 
-      // Check if order is still awaiting pickup
+      // Check if slot is due FIRST before reading the customer order doc
+      const isExp = isOrderExpress(data);
+      const slotForCheck = data.pickupSlot && isExp
+        ? { ...data.pickupSlot, isExpress: true }
+        : (data.pickupSlot || (isExp ? { isExpress: true } : null));
+      if (!isSlotDueForDispatch(slotForCheck, 20)) {
+        continue; // not due yet, keep parked (0 order reads!)
+      }
+
+      // Now verify order is still awaiting pickup
       if (data.userId) {
         const orderSnap = await db.doc(`users/${data.userId}/orders/${orderId}`).get();
         if (orderSnap.exists && !isAwaitingPickup(orderSnap.data().status)) {
@@ -1744,16 +1958,7 @@ async function drainScheduledRiderTasks() {
         }
       }
 
-      // Check if slot is due (within 20 min, overdue, or Express today)
-      const isExp = isOrderExpress(data);
-      const slotForCheck = data.pickupSlot && isExp
-        ? { ...data.pickupSlot, isExpress: true }
-        : (data.pickupSlot || (isExp ? { isExpress: true } : null));
-      if (!isSlotDueForDispatch(slotForCheck, 20)) {
-        continue; // not due yet, keep parked
-      }
-
-      const assignee = await selectRider(extractGeoFromOrder(data));
+      const assignee = await selectRider(extractGeoFromOrder(data), preloadedRiders);
       if (!assignee) continue; // no rider on shift right now
 
       let assignedSuccessfully = false;
@@ -1817,33 +2022,34 @@ async function drainScheduledRiderTasks() {
     }
 
     // 2. DRAIN DUE DELIVERIES FROM ops_delivery_tasks
-    const pendingDelSnap = await db.collection('ops_delivery_tasks')
-      .where('status', 'in', ['pending', 'scheduled'])
-      .limit(50)
-      .get();
-
     for (const delDoc of pendingDelSnap.docs) {
       const delData = delDoc.data();
       if (delData.assignee) continue; // already assigned
       if (delData.manualHold === true || delData.status === 'manual_hold') continue;
+
+      const isExp = isOrderExpress(delData);
+      if (!delData.deliveryDate && !isExp) continue; // customer hasn't selected a date yet (awaiting_slot)
+
+      // Check if slot has arrived / is within 20 min (or Express immediate) BEFORE reading customer order doc!
+      if (!isSlotDueForDispatch({ deliveryDate: delData.deliveryDate, deliveryTime: delData.deliveryTime, isExpress: isExp }, 20)) {
+        continue; // not due yet, keep holding on store shelf (0 order reads!)
+      }
+
       if (delData.userId) {
         const orderSnap = await db.doc(`users/${delData.userId}/orders/${delDoc.id}`).get();
         if (orderSnap.exists && orderSnap.data().manualDeliveryHold === true) continue;
       }
-      const isExp = isOrderExpress(delData);
-      if (!delData.deliveryDate && !isExp) continue; // customer hasn't selected a date yet (awaiting_slot)
 
-      // Check if slot has arrived / is within 20 min (or Express immediate)
-      if (!isSlotDueForDispatch({ deliveryDate: delData.deliveryDate, deliveryTime: delData.deliveryTime, isExpress: isExp }, 20)) {
-        continue; // not due yet, keep holding on store shelf
-      }
-
-      const riderUid = await selectRider(extractGeoFromOrder(delData));
+      const riderUid = await selectRider(extractGeoFromOrder(delData), preloadedRiders);
       if (!riderUid) continue; // no rider on shift right now
 
       const nowTs = TS();
-      const riderStaffSnap = await db.doc(`ops_staff/${riderUid}`).get();
-      const riderStaffData = riderStaffSnap.exists ? riderStaffSnap.data() : null;
+      const staffFromCtx = sharedContext && sharedContext.staffMap ? sharedContext.staffMap.get(riderUid) : null;
+      let riderStaffData = staffFromCtx || null;
+      if (!riderStaffData) {
+        const riderStaffSnap = await db.doc(`ops_staff/${riderUid}`).get();
+        riderStaffData = riderStaffSnap.exists ? riderStaffSnap.data() : null;
+      }
       const rName = riderStaffData?.name || 'SpinZo Delivery Partner';
       const rPhone = riderStaffData?.phone || '';
 
@@ -1868,9 +2074,10 @@ async function drainScheduledRiderTasks() {
           riderName: rName,
           updatedAt: nowTs,
         };
-        await db.doc(`users/${delData.userId}/orders/${delDoc.id}`).set(orderPatch, { merge: true });
-        const vId = delData.vendorId || 'default';
-        await db.doc(`vendors/${vId}/orders/${delDoc.id}`).set(orderPatch, { merge: true });
+        await Promise.all([
+          db.doc(`users/${delData.userId}/orders/${delDoc.id}`).set(orderPatch, { merge: true }),
+          db.doc(`vendors/${delData.vendorId || 'default'}/orders/${delDoc.id}`).set(orderPatch, { merge: true }),
+        ]);
       }
 
       await sendFCMOrderAssignment({
@@ -1892,35 +2099,19 @@ async function drainScheduledRiderTasks() {
 }
 
 /**
- * 1-minute cron check: identifies active wash and dry stages where a helper accepted
- * the task >= 5 minutes ago, but hasn't pressed "Start Washer" / "Start Dryer" (startedAt is null).
- * Dispatches high-priority FCM data message so native Android overlay & heads-up alarm
- * alert the helper outside the app ("Are they still doing pre-stain or do they have to start?").
+ * 1-minute cron check: identifies active wash/dry/tagging/packaging stages due for nudges
+ * and idle machine autopilot alerts. Reuses the single `ops_process` snapshot from
+ * `sharedContext` when invoked by `scheduleDrainWaitingQueues`.
  */
-async function checkUnstartedMachineNudges() {
+async function checkUnstartedMachineNudges(sharedContext = null) {
   try {
-    // Load all currently on-shift staff once.
-    // At night (after clock-out / 11:30 PM force logout), onShiftSnap is empty so ZERO nudges fire.
-    const onShiftSnap = await db.collection('ops_staff').where('onShift', '==', true).get();
-    if (onShiftSnap.empty) return;
+    const ctx = sharedContext || await loadSharedOpsContext({ includeProcesses: true });
+    if (!ctx) return;
 
-    const staffMap = new Map();
-    const workingFloorHelpers = [];
-    const onShiftSupervisors = [];
-    onShiftSnap.forEach((sDoc) => {
-      const sd = sDoc.data();
-      staffMap.set(sDoc.id, sd);
-      if ((sd.role === 'helper' || sd.role === 'iron') && isStaffAvailableForAutoAssign(sd)) {
-        workingFloorHelpers.push({ uid: sDoc.id, ...sd });
-      } else if ((sd.role === 'supervisor' || sd.role === 'admin') && isStaffAvailableForAutoAssign(sd)) {
-        onShiftSupervisors.push({ uid: sDoc.id, ...sd });
-      }
-    });
+    const { staffMap, onShiftHelpers: workingFloorHelpers, onShiftSupervisors, helperRules, resources } = ctx;
 
     // If no floor helpers are actively working (e.g. everyone is on lunch/short break or off-shift), send nothing.
     if (workingFloorHelpers.length === 0) return;
-
-    const helperRules = await loadHelperAssignmentRules();
 
     const isDoingHandsOn = (sd) =>
       Boolean(sd?.activeHelperTask && ['tagging', 'getting_ironed', 'packaging'].includes(sd.activeHelperTask.step));
@@ -1928,9 +2119,6 @@ async function checkUnstartedMachineNudges() {
     const eligibleFloorHelpersForStep = (step) =>
       workingFloorHelpers.filter((h) => !step || isHelperAllowedForStage(h.phone, step, helperRules));
 
-    // Resolve recipient:
-    // - If original assignee is actively working -> alert them (unless hands-on busy -> defer).
-    // - If original assignee is on break or clocked out while floor helpers are working -> route to an eligible free working floor helper!
     const resolveRecipient = (assigneeId, step) => {
       const sd = staffMap.get(assigneeId);
       if (sd && isStaffAvailableForAutoAssign(sd)) {
@@ -1941,9 +2129,6 @@ async function checkUnstartedMachineNudges() {
       return fallback ? fallback.uid : null;
     };
 
-    // Urgent machine actions (detergent @ 3m, softener @ 21m, unload @ 36m/40m):
-    // Alert the assigned working helper directly even if doing hands-on work;
-    // fall back to an eligible working floor helper only if the assignee is on break/off-shift.
     const resolveUrgentRecipient = (assigneeId, step) => {
       const sd = staffMap.get(assigneeId);
       if (sd && isStaffAvailableForAutoAssign(sd)) {
@@ -1955,196 +2140,49 @@ async function checkUnstartedMachineNudges() {
       return candidates.length > 0 ? candidates[0].uid : null;
     };
 
-    const stages = ['getting_washed', 'getting_dried'];
     const now = Date.now();
-    const activeProcs = [];
+    const activeProcs = ctx.liveProcesses || [];
 
-    for (const step of stages) {
-      const snap = await db.collection('ops_process')
-        .where('status', '==', step)
-        .limit(100)
-        .get();
+    // 1-3. Machine nudges (getting_washed, getting_dried) from shared snapshot
+    for (const p of activeProcs) {
+      const step = p.status;
+      if (step !== 'getting_washed' && step !== 'getting_dried') continue;
+      const stageData = p.stages?.[step];
+      if (!stageData || !stageData.assignee) continue;
+      const docRef = db.doc(`ops_process/${p.id}`);
 
-      if (snap.empty) continue;
+      // 1. Unstarted Machine Nudge (Assigned >= 5m ago, but not started)
+      if (isMachineNudgeDue(stageData, step, now)) {
+        const targetStaffId = resolveRecipient(stageData.assignee, step);
+        if (!targetStaffId) continue;
 
-      for (const doc of snap.docs) {
-        const p = doc.data();
-        activeProcs.push({ id: doc.id, ...p });
-        const stageData = p.stages?.[step];
-        if (!stageData || !stageData.assignee) continue;
+        const isWash = step === 'getting_washed';
+        const title = isWash ? 'Washing Status Check' : 'Drying Status Check';
+        const message = isWash
+          ? 'It has been 5+ minutes since this wash task was assigned. Are you still doing pre-stain treatment, or ready to load and start the washer?'
+          : 'It has been 5+ minutes since this drying task was assigned. Are you still transferring/sorting clothes, or ready to start the dryer?';
+        const actionLabel = isWash ? 'START WASHING' : 'START DRYING';
 
-        // 1. Unstarted Machine Nudge (Assigned >= 5m ago, but not started)
-        if (isMachineNudgeDue(stageData, step, now)) {
-          const targetStaffId = resolveRecipient(stageData.assignee, step);
-          if (!targetStaffId) continue;
-
-          const isWash = step === 'getting_washed';
-          const title = isWash ? 'Washing Status Check' : 'Drying Status Check';
-          const message = isWash
-            ? 'It has been 5+ minutes since this wash task was assigned. Are you still doing pre-stain treatment, or ready to load and start the washer?'
-            : 'It has been 5+ minutes since this drying task was assigned. Are you still transferring/sorting clothes, or ready to start the dryer?';
-          const actionLabel = isWash ? 'START WASHING' : 'START DRYING';
-
-          console.log(`[StageNudge] Dispatching FCM unstarted nudge to helper ${targetStaffId} for order ${p.orderId || doc.id} (${step})`);
-
-          const tokInfo = await resolveProcessTokenFallback(p);
-          await sendFCMStageNudge({
-            staffId: targetStaffId,
-            orderId: p.orderId || doc.id,
-            title,
-            message,
-            step,
-            phase: 'accepted',
-            actionLabel,
-            tokenNumber: tokInfo.tokenNumber,
-            tokensMap: tokInfo.tokensMap,
-          });
-
-          // Record lastSentAt in Firestore to suppress repeated FCM alerts for 5 minutes
-          await doc.ref.set({
-            stages: {
-              [step]: {
-                nudge: {
-                  accepted: {
-                    lastSentAt: admin.firestore.Timestamp.now(),
-                    sendCount: admin.firestore.FieldValue.increment(1),
-                  }
-                }
-              }
-            }
-          }, { merge: true });
-        }
-        // 2. Unloaded Machine Nudge (Wash cycle 36m / Dry cycle 40m elapsed, but not unloaded)
-        else if (isMachineUnloadNudgeDue(stageData, step, now)) {
-          const targetStaffId = resolveUrgentRecipient(stageData.assignee, step);
-          if (!targetStaffId) continue;
-
-          const isWash = step === 'getting_washed';
-          const shortId = (p.orderId || doc.id).slice(-6).toUpperCase();
-          const title = isWash ? 'Washing Cycle Complete' : 'Drying Cycle Complete';
-          const message = isWash
-            ? `The 36-minute wash cycle has finished for Order #${shortId}. Please unload the washing machine and transfer load to dryer.`
-            : `The 40-minute dry cycle has finished for Order #${shortId}. Please unload the dryer and transfer load to iron/packaging.`;
-          const actionLabel = 'COMPLETE & UNLOAD';
-
-          console.log(`[StageNudge] Dispatching FCM unload machine nudge to helper ${targetStaffId} for order #${shortId} (${step})`);
-
-          const tokInfo = await resolveProcessTokenFallback(p);
-          await sendFCMStageNudge({
-            staffId: targetStaffId,
-            orderId: p.orderId || doc.id,
-            title,
-            message,
-            step,
-            phase: 'started',
-            actionLabel,
-            tokenNumber: tokInfo.tokenNumber,
-            tokensMap: tokInfo.tokensMap,
-          });
-
-          // Record lastSentAt in Firestore to suppress repeated FCM alerts for 5 minutes
-          await doc.ref.set({
-            stages: {
-              [step]: {
-                nudge: {
-                  started: {
-                    lastSentAt: admin.firestore.Timestamp.now(),
-                    sendCount: admin.firestore.FieldValue.increment(1),
-                  }
-                }
-              }
-            }
-          }, { merge: true });
-        }
-        // 3. Washer chemical milestones (3m detergent / 21m softener) — mirrors in-app WasherReminderModal
-        else if (step === 'getting_washed') {
-          const chemical = washerChemicalNudgeDue(stageData, now);
-          if (!chemical) continue;
-          const targetStaffId = resolveUrgentRecipient(stageData.assignee, step);
-          if (!targetStaffId) continue;
-
-          const shortId = (p.orderId || doc.id).slice(-6).toUpperCase();
-          const isDetergent = chemical === 'detergent';
-
-          console.log(`[StageNudge] Dispatching FCM ${chemical} nudge to helper ${targetStaffId} for order #${shortId}`);
-
-          const tokInfo = await resolveProcessTokenFallback(p);
-          await sendFCMStageNudge({
-            staffId: targetStaffId,
-            orderId: p.orderId || doc.id,
-            title: isDetergent ? 'Add Detergent (3 Min)' : 'Add Softener (21 Min)',
-            message: isDetergent
-              ? `Order #${shortId} has reached 3 minutes in the wash cycle. Please add detergent to Washer now.`
-              : `Order #${shortId} has reached 21 minutes (rinse cycle started). Please add fabric softener now.`,
-            step,
-            phase: chemical,
-            actionLabel: isDetergent ? 'ADD DETERGENT NOW' : 'ADD SOFTENER NOW',
-            tokenNumber: tokInfo.tokenNumber,
-            tokensMap: tokInfo.tokensMap,
-          });
-
-          await doc.ref.set({
-            stages: { [step]: { nudge: { [chemical]: {
-              lastSentAt: admin.firestore.Timestamp.now(),
-              sendCount: admin.firestore.FieldValue.increment(1),
-            } } } },
-          }, { merge: true });
-        }
-      }
-    }
-
-    // 4. Hands-on stage reminders for Tagging & Packaging (10m initial, then every 5m)
-    // Do NOT suppress the helper's own tagging/packaging reminder via isDoingHandsOn!
-    const handsOnStages = ['tagging', 'packaging'];
-    for (const step of handsOnStages) {
-      const snap = await db.collection('ops_process')
-        .where('status', '==', step)
-        .limit(100)
-        .get();
-
-      if (snap.empty) continue;
-
-      for (const doc of snap.docs) {
-        const p = doc.data();
-        activeProcs.push({ id: doc.id, ...p });
-        const stageData = p.stages?.[step];
-        if (!stageData || !stageData.assignee) continue;
-
-        if (!isHandsOnStageNudgeDue(stageData, step, now)) continue;
-
-        // Respect onShift and !onBreak for the assigned helper (no off-shift/night reminders)
-        const sd = staffMap.get(stageData.assignee);
-        if (!sd || !isStaffAvailableForAutoAssign(sd)) continue;
-
-        const targetStaffId = stageData.assignee;
-        const shortId = (p.orderId || doc.id).slice(-6).toUpperCase();
-        const isTagging = step === 'tagging';
-        const title = isTagging ? 'Tagging Reminder' : 'Packaging Reminder';
-        const message = isTagging
-          ? `Order #${shortId} has been in Tagging for 10+ minutes. Please finish tagging and submit to move it to the washer.`
-          : `Order #${shortId} has been in Packaging for 10+ minutes. Please complete packaging and quality photos.`;
-        const actionLabel = isTagging ? 'OPEN TAGGING' : 'COMPLETE PACKAGING';
-
-        console.log(`[StageNudge] Dispatching FCM hands_on (${step}) reminder to helper ${targetStaffId} for order #${shortId}`);
+        console.log(`[StageNudge] Dispatching FCM unstarted nudge to helper ${targetStaffId} for order ${p.orderId || p.id} (${step})`);
 
         const tokInfo = await resolveProcessTokenFallback(p);
         await sendFCMStageNudge({
           staffId: targetStaffId,
-          orderId: p.orderId || doc.id,
+          orderId: p.orderId || p.id,
           title,
           message,
           step,
-          phase: 'hands_on',
+          phase: 'accepted',
           actionLabel,
           tokenNumber: tokInfo.tokenNumber,
           tokensMap: tokInfo.tokensMap,
         });
 
-        await doc.ref.set({
+        await docRef.set({
           stages: {
             [step]: {
               nudge: {
-                hands_on: {
+                accepted: {
                   lastSentAt: admin.firestore.Timestamp.now(),
                   sendCount: admin.firestore.FieldValue.increment(1),
                 }
@@ -2153,17 +2191,136 @@ async function checkUnstartedMachineNudges() {
           }
         }, { merge: true });
       }
+      // 2. Unloaded Machine Nudge (Wash cycle 36m / Dry cycle 40m elapsed, but not unloaded)
+      else if (isMachineUnloadNudgeDue(stageData, step, now)) {
+        const targetStaffId = resolveUrgentRecipient(stageData.assignee, step);
+        if (!targetStaffId) continue;
+
+        const isWash = step === 'getting_washed';
+        const shortId = (p.orderId || p.id).slice(-6).toUpperCase();
+        const title = isWash ? 'Washing Cycle Complete' : 'Drying Cycle Complete';
+        const message = isWash
+          ? `The 36-minute wash cycle has finished for Order #${shortId}. Please unload the washing machine and transfer load to dryer.`
+          : `The 40-minute dry cycle has finished for Order #${shortId}. Please unload the dryer and transfer load to iron/packaging.`;
+        const actionLabel = 'COMPLETE & UNLOAD';
+
+        console.log(`[StageNudge] Dispatching FCM unload machine nudge to helper ${targetStaffId} for order #${shortId} (${step})`);
+
+        const tokInfo = await resolveProcessTokenFallback(p);
+        await sendFCMStageNudge({
+          staffId: targetStaffId,
+          orderId: p.orderId || p.id,
+          title,
+          message,
+          step,
+          phase: 'started',
+          actionLabel,
+          tokenNumber: tokInfo.tokenNumber,
+          tokensMap: tokInfo.tokensMap,
+        });
+
+        await docRef.set({
+          stages: {
+            [step]: {
+              nudge: {
+                started: {
+                  lastSentAt: admin.firestore.Timestamp.now(),
+                  sendCount: admin.firestore.FieldValue.increment(1),
+                }
+              }
+            }
+          }
+        }, { merge: true });
+      }
+      // 3. Washer chemical milestones (3m detergent / 21m softener) — mirrors in-app WasherReminderModal
+      else if (step === 'getting_washed') {
+        const chemical = washerChemicalNudgeDue(stageData, now);
+        if (!chemical) continue;
+        const targetStaffId = resolveUrgentRecipient(stageData.assignee, step);
+        if (!targetStaffId) continue;
+
+        const shortId = (p.orderId || p.id).slice(-6).toUpperCase();
+        const isDetergent = chemical === 'detergent';
+
+        console.log(`[StageNudge] Dispatching FCM ${chemical} nudge to helper ${targetStaffId} for order #${shortId}`);
+
+        const tokInfo = await resolveProcessTokenFallback(p);
+        await sendFCMStageNudge({
+          staffId: targetStaffId,
+          orderId: p.orderId || p.id,
+          title: isDetergent ? 'Add Detergent (3 Min)' : 'Add Softener (21 Min)',
+          message: isDetergent
+            ? `Order #${shortId} has reached 3 minutes in the wash cycle. Please add detergent to Washer now.`
+            : `Order #${shortId} has reached 21 minutes (rinse cycle started). Please add fabric softener now.`,
+          step,
+          phase: chemical,
+          actionLabel: isDetergent ? 'ADD DETERGENT NOW' : 'ADD SOFTENER NOW',
+          tokenNumber: tokInfo.tokenNumber,
+          tokensMap: tokInfo.tokensMap,
+        });
+
+        await docRef.set({
+          stages: { [step]: { nudge: { [chemical]: {
+            lastSentAt: admin.firestore.Timestamp.now(),
+            sendCount: admin.firestore.FieldValue.increment(1),
+          } } } },
+        }, { merge: true });
+      }
+    }
+
+    // 4. Hands-on stage reminders for Tagging & Packaging (10m initial, then every 5m) from shared snapshot
+    for (const p of activeProcs) {
+      const step = p.status;
+      if (step !== 'tagging' && step !== 'packaging') continue;
+      const stageData = p.stages?.[step];
+      if (!stageData || !stageData.assignee) continue;
+
+      if (!isHandsOnStageNudgeDue(stageData, step, now)) continue;
+
+      const sd = staffMap.get(stageData.assignee);
+      if (!sd || !isStaffAvailableForAutoAssign(sd)) continue;
+
+      const targetStaffId = stageData.assignee;
+      const shortId = (p.orderId || p.id).slice(-6).toUpperCase();
+      const isTagging = step === 'tagging';
+      const title = isTagging ? 'Tagging Reminder' : 'Packaging Reminder';
+      const message = isTagging
+        ? `Order #${shortId} has been in Tagging for 10+ minutes. Please finish tagging and submit to move it to the washer.`
+        : `Order #${shortId} has been in Packaging for 10+ minutes. Please complete packaging and quality photos.`;
+      const actionLabel = isTagging ? 'OPEN TAGGING' : 'COMPLETE PACKAGING';
+
+      console.log(`[StageNudge] Dispatching FCM hands_on (${step}) reminder to helper ${targetStaffId} for order #${shortId}`);
+
+      const tokInfo = await resolveProcessTokenFallback(p);
+      await sendFCMStageNudge({
+        staffId: targetStaffId,
+        orderId: p.orderId || p.id,
+        title,
+        message,
+        step,
+        phase: 'hands_on',
+        actionLabel,
+        tokenNumber: tokInfo.tokenNumber,
+        tokensMap: tokInfo.tokensMap,
+      });
+
+      await db.doc(`ops_process/${p.id}`).set({
+        stages: {
+          [step]: {
+            nudge: {
+              hands_on: {
+                lastSentAt: admin.firestore.Timestamp.now(),
+                sendCount: admin.firestore.FieldValue.increment(1),
+              }
+            }
+          }
+        }
+      }, { merge: true });
     }
 
     // 5. Idle Machine Autopilot Alert (10-minute throttle per machine type via config/autopilotAlerts)
-    const [resSnap, alertSnap] = await Promise.all([
-      db.doc('config/storeResources').get(),
-      db.doc('config/autopilotAlerts').get(),
-    ]);
-    const resources = resSnap.exists ? resSnap.data() : { washers: 2, dryers: 2 };
-    const maxWashers = resources.washers || 2;
-    const maxDryers = resources.dryers || 2;
-    const alertData = alertSnap.exists ? alertSnap.data() : {};
+    const maxWashers = (resources && resources.washers) || 2;
+    const maxDryers = (resources && resources.dryers) || 2;
 
     const occupiedWashers = getOccupiedMachines('getting_washed', activeProcs).length;
     const occupiedDryers = getOccupiedMachines('getting_dried', activeProcs).length;
@@ -2185,6 +2342,13 @@ async function checkUnstartedMachineNudges() {
       }
     }
 
+    const washerIdleCandidate = occupiedWashers < maxWashers && waitingWashCount > 0;
+    const dryerIdleCandidate = occupiedDryers < maxDryers && waitingDryCount > 0;
+    if (!washerIdleCandidate && !dryerIdleCandidate) return;
+
+    const alertSnap = await db.doc('config/autopilotAlerts').get();
+    const alertData = alertSnap.exists ? alertSnap.data() : {};
+
     const toMs = (t) => (!t ? 0 : typeof t.toMillis === 'function' ? t.toMillis() : typeof t === 'number' ? t : new Date(t).getTime());
     const IDLE_ALERT_COOLDOWN_MS = 10 * 60 * 1000;
     const lastWasherAlertMs = toMs(alertData.lastWasherIdleAlertAt);
@@ -2201,7 +2365,7 @@ async function checkUnstartedMachineNudges() {
 
     const alertPatch = {};
 
-    if (occupiedWashers < maxWashers && waitingWashCount > 0 && now - lastWasherAlertMs >= IDLE_ALERT_COOLDOWN_MS) {
+    if (washerIdleCandidate && now - lastWasherAlertMs >= IDLE_ALERT_COOLDOWN_MS) {
       const washRecipientIds = getIdleAlertRecipients('getting_washed');
       const emptyWashers = maxWashers - occupiedWashers;
       const msg = `⚡ Washer Idle! ${emptyWashers}/${maxWashers} washers empty with ${waitingWashCount} wash ${waitingWashCount === 1 ? 'order' : 'orders'} waiting on floor — tag & load now.`;
@@ -2222,7 +2386,7 @@ async function checkUnstartedMachineNudges() {
       alertPatch.lastWasherIdleAlertAt = admin.firestore.Timestamp.now();
     }
 
-    if (occupiedDryers < maxDryers && waitingDryCount > 0 && now - lastDryerAlertMs >= IDLE_ALERT_COOLDOWN_MS) {
+    if (dryerIdleCandidate && now - lastDryerAlertMs >= IDLE_ALERT_COOLDOWN_MS) {
       const dryRecipientIds = getIdleAlertRecipients('getting_dried');
       const emptyDryers = maxDryers - occupiedDryers;
       const msg = `⚡ Dryer Idle! ${emptyDryers}/${maxDryers} dryers empty with ${waitingDryCount} ${waitingDryCount === 1 ? 'order' : 'orders'} ready to dry.`;
@@ -2252,26 +2416,29 @@ async function checkUnstartedMachineNudges() {
 }
 
 /**
- * 1-minute heartbeat cron: guarantees that unassigned operations tasks across washing,
- * drying, ironing, and packaging, as well as scheduled rider pickups and deliveries entering their
- * dispatch window, are automatically dispatched.
- * Also checks for unstarted machine tasks (5m grace window) and alerts helpers outside the app.
+ * 1-minute heartbeat cron (co-located in asia-south1, cpu: 0.25, concurrency: 1):
+ * - Early-exits in 1 read overnight when zero staff are on shift.
+ * - Shares a single ops_process snapshot across queue draining and stage/machine nudges.
  */
 exports.scheduleDrainWaitingQueues = onSchedule({
   schedule: 'every 1 minutes',
   timeZone: 'Asia/Kolkata',
-}, async (event) => {
+  ...ASIA_TRIGGER_OPTS,
+}, async () => {
+  const sharedContext = await loadSharedOpsContext({ includeProcesses: true });
+  if (!sharedContext) return; // Zero staff on shift (1 read/min overnight)
+
   await Promise.allSettled([
-    drainWaitingOpsQueues(),
-    drainScheduledRiderTasks(),
+    drainWaitingOpsQueues(null, { sharedContext, quiet: true }),
+    drainScheduledRiderTasks(sharedContext),
   ]);
-  await checkUnstartedMachineNudges();
+  await checkUnstartedMachineNudges(sharedContext);
 });
 
 // Keep the rider's task/queue in sync when an order's status changes elsewhere
 // (e.g. canceled, or pickup_completed via the admin panel instead of opsStatusSync),
 // or when an order is deleted entirely from the main Livfresh admin panel.
-exports.syncTaskFromOrder = onDocumentWritten('users/{userId}/orders/{orderId}', async (event) => {
+exports.syncTaskFromOrder = onDocumentWritten({ document: 'users/{userId}/orders/{orderId}', ...ASIA_TRIGGER_OPTS }, async (event) => {
   if (!event.data) return;
 
   const orderId = event.params.orderId;
@@ -2301,6 +2468,9 @@ exports.syncTaskFromOrder = onDocumentWritten('users/{userId}/orders/{orderId}',
   const before = event.data.before.data();
   const after = event.data.after.data();
   if (!before || !after) return;
+
+  // Early-exit immediately on GPS/timestamp-only writes or unchanged status (0 Firestore reads)
+  if (isOrderUpdateGpsOrTimestampOnly(before, after) || before.status === after.status) return;
 
   const trans = taskTransition(before.status, after.status);
   if (!trans) return;
@@ -2388,11 +2558,14 @@ exports.syncTaskFromOrder = onDocumentWritten('users/{userId}/orders/{orderId}',
   });
 
 // When an order becomes 'ready' or has its delivery slot scheduled, sync delivery task for rider dispatch.
-exports.syncDeliveryTask = onDocumentUpdated('users/{userId}/orders/{orderId}', async (event) => {
+exports.syncDeliveryTask = onDocumentUpdated({ document: 'users/{userId}/orders/{orderId}', ...ASIA_TRIGGER_OPTS }, async (event) => {
   if (!event.data) return;
   const before = event.data.before.data();
   const after = event.data.after.data();
   if (!before || !after) return;
+
+  // Early-exit immediately on GPS/timestamp-only writes (0 Firestore reads)
+  if (isOrderUpdateGpsOrTimestampOnly(before, after)) return;
 
   const orderId = event.params.orderId;
   const userId = event.params.userId;
@@ -2602,35 +2775,21 @@ exports.syncDeliveryTask = onDocumentUpdated('users/{userId}/orders/{orderId}', 
   }
 });
 
-exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request) => {
+async function handleOpsProcessing(request) {
   try {
     const auth = request.auth;
     if (!auth) return { ok: false, error: 'unauthorized' };
     const phone = normalizePhone(auth.token && auth.token.phone_number);
     if (!phone) return { ok: false, error: 'unauthorized' };
 
-    const rosterSnap = await db.doc('config/opsStaff').get();
-    const rosterPhones = rosterSnap.exists && rosterSnap.data().phones ? rosterSnap.data().phones : {};
-    let role = rosterPhones[phone];
-    if (!role) {
-      const staffDoc = await db.doc(`ops_staff/${auth.uid}`).get();
-      if (staffDoc.exists) {
-        role = staffDoc.data().role;
-      }
-    }
-    if (role !== 'helper' && role !== 'iron' && role !== 'supervisor' && role !== 'rider' && role !== 'admin') return { ok: false, error: 'unauthorized' };
-
     const data = request.data || {};
-    const orderId = data.orderId;
     const action = data.action;
+    const orderId = (typeof data.orderId === 'string' && data.orderId)
+      ? data.orderId
+      : (typeof data.processId === 'string' && data.processId ? data.processId : '');
     if (!orderId || typeof orderId !== 'string') return { ok: false, error: 'invalid_input' };
-    if (!['claim', 'acceptStep', 'startStep', 'completeStep', 'completePackaging', 'printLabels', 'scanGarment', 'tagAllGarments', 'unregisterGarment', 'submitTagging', 'printBundleLabels', 'editOrder', 'markChemicalAdded', 'snoozeNudge', 'reportDamage'].includes(action)) {
+    if (!['claim', 'acceptStep', 'startStep', 'completeStep', 'completePackaging', 'printLabels', 'scanGarment', 'scanGarmentsBatch', 'tagAllGarments', 'unregisterGarment', 'submitTagging', 'printBundleLabels', 'editOrder', 'markChemicalAdded', 'snoozeNudge', 'reportDamage'].includes(action)) {
       return { ok: false, error: 'invalid_input' };
-    }
-
-    // Riders may only use editOrder via this endpoint; all other actions are helper/supervisor/iron only.
-    if (role === 'rider' && action !== 'editOrder') {
-      return { ok: false, error: 'unauthorized' };
     }
 
     // Sanitize orderId and processId (handling composite IDs like orderId__wash_fold)
@@ -2640,13 +2799,52 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
     }
     const processId = data.processId || orderId;
     const processRef = db.doc(`ops_process/${processId}`);
-    const processSnap = await processRef.get();
 
-    let taskSnap = await db.doc(`ops_tasks/${realOrderId}`).get();
-    if (!taskSnap.exists && realOrderId !== orderId) {
+    const processOnlyActions = new Set([
+      'acceptStep',
+      'printLabels',
+      'printBundleLabels',
+      'scanGarment',
+      'scanGarmentsBatch',
+      'tagAllGarments',
+      'unregisterGarment',
+      'markChemicalAdded',
+      'snoozeNudge',
+    ]);
+    const needTaskLookup = !data.userId || (!data.vendorId && !processOnlyActions.has(action));
+    const needCallerStaff = ['claim', 'acceptStep', 'startStep', 'reportDamage'].includes(action);
+
+    // Parallel preamble: 1 RTT instead of 3-4 sequential reads
+    const [rosterSnap, processSnap, initialTaskSnap, initialCallerStaffSnap] = await Promise.all([
+      db.doc('config/opsStaff').get(),
+      processRef.get(),
+      needTaskLookup ? db.doc(`ops_tasks/${realOrderId}`).get() : Promise.resolve(null),
+      needCallerStaff ? db.doc(`ops_staff/${auth.uid}`).get() : Promise.resolve(null),
+    ]);
+
+    const rosterPhones = rosterSnap.exists && rosterSnap.data().phones ? rosterSnap.data().phones : {};
+    let role = rosterPhones[phone];
+    let callerStaffSnap = initialCallerStaffSnap;
+    if (!role) {
+      if (!callerStaffSnap) {
+        callerStaffSnap = await db.doc(`ops_staff/${auth.uid}`).get();
+      }
+      if (callerStaffSnap.exists) {
+        role = callerStaffSnap.data().role;
+      }
+    }
+    if (role !== 'helper' && role !== 'iron' && role !== 'supervisor' && role !== 'rider' && role !== 'admin') return { ok: false, error: 'unauthorized' };
+
+    // Riders may only use editOrder via this endpoint; all other actions are helper/supervisor/iron only.
+    if (role === 'rider' && action !== 'editOrder') {
+      return { ok: false, error: 'unauthorized' };
+    }
+
+    let taskSnap = initialTaskSnap;
+    if (needTaskLookup && (!taskSnap || !taskSnap.exists) && realOrderId !== orderId) {
       taskSnap = await db.doc(`ops_tasks/${orderId}`).get();
     }
-    const task = taskSnap.exists ? taskSnap.data() : null;
+    const task = taskSnap && taskSnap.exists ? taskSnap.data() : null;
     let userId = (data.userId && typeof data.userId === 'string' ? data.userId : null) || (task && task.userId);
     let vendorId = (data.vendorId && typeof data.vendorId === 'string' ? data.vendorId : null);
 
@@ -2659,7 +2857,7 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
     }
 
     // Fallback 1: try ops_queue (parked orders awaiting pickup or helper claim)
-    if (!userId) {
+    if (!userId && !processOnlyActions.has(action)) {
       let queueSnap = await db.doc(`ops_queue/${realOrderId}`).get();
       if (!queueSnap.exists && realOrderId !== orderId) {
         queueSnap = await db.doc(`ops_queue/${orderId}`).get();
@@ -2672,7 +2870,7 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
     }
 
     // Fallback 2: collectionGroup search across orders if task/process docs were not present
-    if (!userId) {
+    if (!userId && !processOnlyActions.has(action)) {
       try {
         const cgSnap = await db.collectionGroup('orders')
           .where(admin.firestore.FieldPath.documentId(), '==', realOrderId)
@@ -2689,15 +2887,15 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
       }
     }
 
-    // For snoozeNudge, we operate directly on ops_process document and don't strictly require userId
-    if (!userId && action === 'snoozeNudge') {
+    // Process-only actions operate directly on ops_process and don't strictly require userId
+    if (!userId && processOnlyActions.has(action)) {
       userId = 'ops_internal';
     }
 
     if (!userId) return { ok: false, error: 'not_found' };
 
     const orderRef = db.doc(`users/${userId}/orders/${realOrderId}`);
-    if (!vendorId) {
+    if (!vendorId && !processOnlyActions.has(action)) {
       const orderSnap = await orderRef.get();
       if (orderSnap.exists && orderSnap.data().vendorId) {
         vendorId = orderSnap.data().vendorId;
@@ -2935,7 +3133,6 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
   }
 
   if (action === 'acceptStep') {
-    const processSnap = await processRef.get();
     if (!processSnap.exists) return { ok: false, error: 'not_found' };
     const process = processSnap.data();
     const step = process.steps[process.currentIndex];
@@ -2956,8 +3153,9 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
 
     if (stage && stage.assignee && stage.assignee !== auth.uid) return { ok: false, error: 'already_claimed' };
 
-    const staffSnap = await db.doc(`ops_staff/${auth.uid}`).get();
+    const staffSnap = callerStaffSnap || await db.doc(`ops_staff/${auth.uid}`).get();
     const name = staffSnap.exists ? staffSnap.data().name || '' : '';
+    const hasStaffDoc = staffSnap.exists;
 
     try {
       const result = await db.runTransaction(async (tx) => {
@@ -2973,16 +3171,23 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
         tx.update(processRef, {
           stages: {
             ...(fresh.stages || {}),
-            [step]: { 
-              ...(s || {}), 
-              assignee: auth.uid, 
-              assigneeName: name, 
-              acceptedAt: now, 
+            [step]: {
+              ...(s || {}),
+              assignee: auth.uid,
+              assigneeName: name,
+              acceptedAt: now,
               queuedAt: s?.queuedAt || now,
-              ...(isMachineTask ? {} : { startedAt: s?.startedAt || now }) 
+              ...(isMachineTask ? {} : { startedAt: s?.startedAt || now })
             },
           },
         });
+
+        // Fold activeHelperTask update directly into the acceptStep transaction
+        if (hasStaffDoc) {
+          tx.update(db.doc(`ops_staff/${auth.uid}`), {
+            activeHelperTask: { orderId: fresh.orderId || realOrderId, step }
+          });
+        }
 
         return { ok: true };
       });
@@ -2994,7 +3199,6 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
   }
 
   if (action === 'startStep') {
-    const processSnap = await processRef.get();
     if (!processSnap.exists) return { ok: false, error: 'not_found' };
     const process = processSnap.data();
     const steps = Array.isArray(process.steps) ? process.steps : [];
@@ -3016,8 +3220,12 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
 
     if (stage && stage.startedAt) return { ok: true, status: 'already_started', step };
 
-    const staffSnap = await db.doc(`ops_staff/${auth.uid}`).get();
-    const name = staffSnap.exists ? staffSnap.data().name || '' : '';
+    const staffSnap = callerStaffSnap || await db.doc(`ops_staff/${auth.uid}`).get();
+    const staffData = staffSnap.exists ? staffSnap.data() : null;
+    const name = staffData ? (staffData.name || '') : '';
+    const shouldClearActiveTask =
+      (step === 'getting_washed' || step === 'getting_dried') &&
+      Boolean(staffData && staffData.activeHelperTask && staffData.activeHelperTask.step === step);
 
     try {
       const result = await db.runTransaction(async (tx) => {
@@ -3041,30 +3249,30 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
           if (!canCoverBreak) return { ok: false, error: 'already_claimed' };
         }
 
-        // Validate the order status BEFORE issuing any write for production steps
-        if (isProductionStep(step)) {
-          const orderFreshSnap = await tx.get(orderRef);
-          if (orderFreshSnap.exists) {
-            const orderFresh = orderFreshSnap.data();
-            if (orderFresh && orderFresh.status && orderFresh.status !== 'processing') {
-              return { ok: false, error: 'invalid_state' };
-            }
+        // Parallelize order status check + machine capacity guard reads before writes
+        const needsOrderCheck = isProductionStep(step);
+        const needsCapacityCheck = ['getting_washed', 'getting_dried', 'getting_ironed'].includes(step);
+        const [orderFreshSnap, resSnap, activeSnap] = await Promise.all([
+          needsOrderCheck ? tx.get(orderRef) : Promise.resolve(null),
+          needsCapacityCheck ? tx.get(db.doc('config/storeResources')) : Promise.resolve(null),
+          needsCapacityCheck ? tx.get(db.collection('ops_process').where('status', '==', step)) : Promise.resolve(null),
+        ]);
+
+        if (needsOrderCheck && orderFreshSnap && orderFreshSnap.exists) {
+          const orderFresh = orderFreshSnap.data();
+          if (orderFresh && orderFresh.status && orderFresh.status !== 'processing') {
+            return { ok: false, error: 'invalid_state' };
           }
         }
 
-        // Machine capacity guard: washers, dryers, and irons cannot exceed physical store limits
-        if (['getting_washed', 'getting_dried', 'getting_ironed'].includes(step)) {
-          const resSnap = await tx.get(db.doc('config/storeResources'));
-          const resData = resSnap.exists ? resSnap.data() : {};
+        if (needsCapacityCheck) {
+          const resData = resSnap && resSnap.exists ? resSnap.data() : {};
           const maxCapacity = step === 'getting_washed'
             ? (resData.washers ?? 2)
             : step === 'getting_dried'
               ? (resData.dryers ?? 2)
               : (resData.ironingStations ?? 2);
 
-          const activeSnap = await tx.get(
-            db.collection('ops_process').where('status', '==', step)
-          );
           let runningCount = 0;
           activeSnap.forEach((doc) => {
             if (doc.id === processRef.id) return;
@@ -3100,6 +3308,13 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
           },
         });
 
+        // Free helper active hands-on task atomically when machine cycle starts
+        if (shouldClearActiveTask) {
+          tx.update(db.doc(`ops_staff/${auth.uid}`), {
+            activeHelperTask: admin.firestore.FieldValue.delete()
+          });
+        }
+
         // Production processingStep is written ONLY for production steps
         if (isProductionStep(step)) {
           const updateData = { processingStep: step, updatedAt: now };
@@ -3109,29 +3324,7 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
         return { ok: true, step };
       });
 
-      if (result && result.ok) {
-        // Free helper active hands-on task when machine cycle starts
-        if (step === 'getting_washed' || step === 'getting_dried') {
-          try {
-            const sDoc = await db.doc(`ops_staff/${auth.uid}`).get();
-            if (sDoc.exists && sDoc.data().activeHelperTask?.step === step) {
-              await db.doc(`ops_staff/${auth.uid}`).update({
-                activeHelperTask: admin.firestore.FieldValue.delete()
-              });
-            }
-          } catch (err) {
-            console.warn(`[startStep] Clearing activeHelperTask failed for ${auth.uid}:`, err);
-          }
-        }
-
-        // Immediately drain queue so next machine gets loaded without delay
-        try {
-          await drainWaitingOpsQueues();
-        } catch (drainErr) {
-          console.error('[startStep] drainWaitingOpsQueues failed:', drainErr);
-        }
-      }
-
+      // Queue draining after startedAt transition is handled asynchronously by onOpsProcessUpdated trigger.
       return result;
     } catch (err) {
       console.error('opsProcessing startStep failed', err);
@@ -3198,15 +3391,20 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
         const nextStatus = nextIndex < steps.length ? steps[nextIndex] : 'done';
 
         // NOTE: In Firestore transactions, ALL READS MUST EXECUTE BEFORE ANY WRITES.
-        // Read all sibling processes when siblingCount > 1 for multi-load aggregation & completion check.
+        // Read all sibling processes when siblingCount > 1 for multi-load aggregation & completion check,
+        // and read assignee's ops_staff doc once to guard activeHelperTask cleanup & resolve fallback assigneeName.
         const siblingCount = process.siblingCount || 1;
         const parentId = process.parentOrderId || realOrderId;
-        let allProcessesSnap = null;
-        if (siblingCount > 1) {
-          allProcessesSnap = await tx.get(
-            db.collection('ops_process').where('parentOrderId', '==', parentId)
-          );
-        }
+        const assigneeUidForLookup = stage.assignee || (!stage.assigneeName ? auth.uid : null);
+        const [allProcessesSnap, assigneeStaffSnap] = await Promise.all([
+          siblingCount > 1
+            ? tx.get(db.collection('ops_process').where('parentOrderId', '==', parentId))
+            : Promise.resolve(null),
+          assigneeUidForLookup
+            ? tx.get(db.doc(`ops_staff/${assigneeUidForLookup}`))
+            : Promise.resolve(null),
+        ]);
+        const resolvedAssigneeName = stage.assigneeName || (assigneeStaffSnap && assigneeStaffSnap.exists ? (assigneeStaffSnap.data().name || '') : '');
 
         // --- BEGIN WRITES ---
         const updatedStages = {
@@ -3232,15 +3430,11 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
           status: nextStatus,
         });
 
-        // Clear activeHelperTask for the helper who completed this step
-        if (stage.assignee) {
-          try {
-            tx.update(db.doc(`ops_staff/${stage.assignee}`), {
-              activeHelperTask: admin.firestore.FieldValue.delete()
-            });
-          } catch (e) {
-            console.warn('Could not clear activeHelperTask on staff doc', e);
-          }
+        // Clear activeHelperTask for the helper who completed this step (guarded against missing ops_staff doc)
+        if (stage.assignee && assigneeStaffSnap && assigneeStaffSnap.exists) {
+          tx.update(db.doc(`ops_staff/${stage.assignee}`), {
+            activeHelperTask: admin.firestore.FieldValue.delete()
+          });
         }
 
         // Dual-write to ops_stage_metrics for permanent historical tracking
@@ -3262,7 +3456,7 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
           loadIndex: process.loadIndex || 1,
           loadCount: process.loadCount || process.siblingCount || 1,
           assignee: stage.assignee || auth.uid,
-          assigneeName: stage.assigneeName || name,
+          assigneeName: resolvedAssigneeName,
           acceptedAt: stage.acceptedAt || stage.startedAt || completedAt,
           startedAt: stage.startedAt || completedAt,
           completedAt,
@@ -3318,19 +3512,7 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
         return { ok: true, currentIndex: nextIndex, status: nextStatus };
       });
 
-      if (result && result.ok && result.status && result.status !== 'done') {
-        try {
-          await autoAssignStage(processRef.id, result.status, { previousAssignee: auth.uid });
-        } catch (autoErr) {
-          console.error(`[completeStep] autoAssignStage failed:`, autoErr);
-        }
-      }
-      try {
-        await drainWaitingOpsQueues();
-      } catch (drainErr) {
-        console.error(`[completeStep] drainWaitingOpsQueues failed:`, drainErr);
-      }
-
+      // Next-stage autoAssignStage + drainWaitingOpsQueues run asynchronously via onOpsProcessUpdated trigger.
       return result;
     } catch (err) {
       console.error('opsProcessing completeStep failed', err);
@@ -3338,11 +3520,10 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
     }
   }
 
-  // Tagging actions operate on the caller's own tagging stage (assigned at claim).
+  // Tagging actions operate on the caller's own tagging stage (reuses already-fetched processSnap).
   const taggingGate = async () => {
-    const ps = await processRef.get();
-    if (!ps.exists) return { ok: false, error: 'not_found', process: null };
-    const p = ps.data();
+    if (!processSnap.exists) return { ok: false, error: 'not_found', process: null };
+    const p = processSnap.data();
     const tagStage = p.stages && p.stages.tagging;
     if (!tagStage || tagStage.assignee !== auth.uid) return { ok: false, error: 'unauthorized', process: p };
     if (tagStage.completedAt) return { ok: false, error: 'already_submitted', process: p };
@@ -3370,16 +3551,12 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
   if (action === 'printBundleLabels') {
     const count = Number(data.count);
     if (!Number.isInteger(count) || count < 1 || count > 500) return { ok: false, error: 'invalid_input' };
-    const ps = await processRef.get();
-    if (!ps.exists) return { ok: false, error: 'not_found' };
-    const process = ps.data();
+    if (!processSnap.exists) return { ok: false, error: 'not_found' };
+    const process = processSnap.data();
     const stage = process.stages && process.stages.packaging;
     if (!stage || (stage.assignee !== auth.uid && role !== 'supervisor' && role !== 'admin')) return { ok: false, error: 'unauthorized' };
 
-    const bundleLabels = [];
-    for (let seq = 1; seq <= count; seq++) {
-      bundleLabels.push({ seq, qr: `SPNZ_BDL:${orderId}:${seq}` });
-    }
+    const bundleLabels = generateBundleLabels(orderId, count);
 
     await processRef.update({
       'stages.packaging.bundleLabelsPrintedAt': now,
@@ -3420,6 +3597,96 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
       return result;
     } catch (err) {
       console.error('opsProcessing scanGarment failed', err);
+      return { ok: false, error: 'server_error' };
+    }
+  }
+
+  if (action === 'scanGarmentsBatch') {
+    const qrs = Array.isArray(data.qrs) ? data.qrs : null;
+    const requestedCount = data.count !== undefined ? Number(data.count) : null;
+    if ((!qrs || qrs.length === 0) && (!Number.isInteger(requestedCount) || requestedCount < 1 || requestedCount > 500)) {
+      return { ok: false, error: 'invalid_input' };
+    }
+
+    try {
+      const result = await db.runTransaction(async (tx) => {
+        const ps = await tx.get(processRef);
+        if (!ps.exists) return { ok: false, error: 'not_found' };
+        const p = ps.data();
+        const tagStage = p.stages && p.stages.tagging;
+        if (!tagStage || (tagStage.assignee !== auth.uid && role !== 'supervisor' && role !== 'admin')) {
+          return { ok: false, error: 'unauthorized' };
+        }
+        if (tagStage.completedAt) return { ok: false, error: 'already_submitted' };
+
+        const garments = p.garments || {};
+        const canonicalOrderId = p.orderId || realOrderId || orderId;
+        let count = Number(garments.count) || 0;
+        let labels = Array.isArray(garments.labels) ? garments.labels : [];
+
+        if (count < 1 && Number.isInteger(requestedCount) && requestedCount >= 1 && requestedCount <= 500) {
+          count = requestedCount;
+          if (labels.length === 0) {
+            labels = generateLabels(canonicalOrderId, count);
+          }
+        }
+
+        const existing = Array.isArray(garments.registered) ? garments.registered : [];
+        const existingSeqs = new Set(existing.map((r) => r.seq));
+        const merged = [...existing];
+        const addedSeqs = [];
+
+        if (qrs && qrs.length > 0) {
+          for (const rawQr of qrs) {
+            const qrStr = String(rawQr || '');
+            const parsed =
+              parseGarmentQr(qrStr, orderId) ||
+              parseGarmentQr(qrStr, canonicalOrderId) ||
+              parseGarmentQr(qrStr, realOrderId);
+            if (!parsed) continue;
+            if (parsed.seq < 1 || (count > 0 && parsed.seq > count)) continue;
+            if (existingSeqs.has(parsed.seq)) continue;
+            existingSeqs.add(parsed.seq);
+            merged.push({ ...parsed, scannedAt: now, scannedBy: auth.uid });
+            addedSeqs.push(parsed.seq);
+          }
+          if (addedSeqs.length === 0 && existing.length === 0) {
+            return { ok: false, error: 'not_this_order' };
+          }
+          if (count < 1 && merged.length > 0) {
+            count = Math.max(...merged.map((r) => r.seq));
+          }
+        } else {
+          if (count < 1) return { ok: false, error: 'no_count' };
+          for (let seq = 1; seq <= count; seq++) {
+            if (!existingSeqs.has(seq)) {
+              existingSeqs.add(seq);
+              merged.push({
+                orderId: canonicalOrderId,
+                seq,
+                qr: `SPNZ:${canonicalOrderId}:${seq}`,
+                scannedAt: now,
+                scannedBy: auth.uid,
+              });
+              addedSeqs.push(seq);
+            }
+          }
+        }
+
+        tx.update(processRef, {
+          garments: {
+            ...garments,
+            count,
+            ...(labels.length > 0 ? { labels } : {}),
+            ...(garments.labelsPrintedAt ? {} : { labelsPrintedAt: now }),
+            registered: merged,
+          },
+        });
+        return { ok: true, count: merged.length, addedCount: addedSeqs.length, addedSeqs };
+      });
+      return result;
+    } catch (err) {
+      console.error('opsProcessing scanGarmentsBatch failed', err);
       return { ok: false, error: 'server_error' };
     }
   }
@@ -3512,15 +3779,19 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
         const nextIndex = p.currentIndex + 1;
         const nextStatus = nextIndex < healedSteps.length ? healedSteps[nextIndex] : 'done';
 
-        // Read all sibling processes BEFORE any writes for multi-load aggregation & completion check
+        // Read all sibling processes & assignee ops_staff doc BEFORE any writes
         const siblingCount = p.siblingCount || 1;
         const parentId = p.parentOrderId || realOrderId;
-        let allProcessesSnap = null;
-        if (siblingCount > 1) {
-          allProcessesSnap = await tx.get(
-            db.collection('ops_process').where('parentOrderId', '==', parentId)
-          );
-        }
+        const tagAssigneeUidForLookup = tagStage.assignee || (!tagStage.assigneeName ? auth.uid : null);
+        const [allProcessesSnap, tagAssigneeStaffSnap] = await Promise.all([
+          siblingCount > 1
+            ? tx.get(db.collection('ops_process').where('parentOrderId', '==', parentId))
+            : Promise.resolve(null),
+          tagAssigneeUidForLookup
+            ? tx.get(db.doc(`ops_staff/${tagAssigneeUidForLookup}`))
+            : Promise.resolve(null),
+        ]);
+        const resolvedTagAssigneeName = tagStage.assigneeName || (tagAssigneeStaffSnap && tagAssigneeStaffSnap.exists ? (tagAssigneeStaffSnap.data().name || '') : '');
 
         const updatedStages = {
           ...(p.stages || {}),
@@ -3548,15 +3819,11 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
           status: nextStatus,
         });
 
-        // Clear activeHelperTask for the helper who completed tagging
-        if (tagStage.assignee) {
-          try {
-            tx.update(db.doc(`ops_staff/${tagStage.assignee}`), {
-              activeHelperTask: admin.firestore.FieldValue.delete()
-            });
-          } catch (e) {
-            console.warn('Could not clear activeHelperTask on staff doc', e);
-          }
+        // Clear activeHelperTask for the helper who completed tagging (guarded against missing ops_staff doc)
+        if (tagStage.assignee && tagAssigneeStaffSnap && tagAssigneeStaffSnap.exists) {
+          tx.update(db.doc(`ops_staff/${tagStage.assignee}`), {
+            activeHelperTask: admin.firestore.FieldValue.delete()
+          });
         }
 
         // Dual-write to ops_stage_metrics for permanent historical tracking
@@ -3578,7 +3845,7 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
           loadIndex: p.loadIndex || 1,
           loadCount: p.loadCount || p.siblingCount || 1,
           assignee: tagStage.assignee || auth.uid,
-          assigneeName: tagStage.assigneeName || name,
+          assigneeName: resolvedTagAssigneeName,
           acceptedAt: tagStage.acceptedAt || tagStage.startedAt || completedAt,
           startedAt: tagStage.startedAt || completedAt,
           completedAt,
@@ -3635,22 +3902,7 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
         return { ok: true, currentIndex: nextIndex, status: nextStatus };
       });
 
-      // Immediately auto-assign next stage (e.g. getting_ironed or getting_washed)
-      if (result && result.ok && result.status && result.status !== 'done') {
-        try {
-          await autoAssignStage(processRef.id, result.status, { previousAssignee: auth.uid });
-        } catch (autoErr) {
-          console.error(`[submitTagging] autoAssignStage failed:`, autoErr);
-        }
-      }
-
-      // Drain queued orders across all operational stages
-      try {
-        await drainWaitingOpsQueues();
-      } catch (drainErr) {
-        console.error(`[submitTagging] drainWaitingOpsQueues failed:`, drainErr);
-      }
-
+      // Next-stage autoAssignStage + drainWaitingOpsQueues run asynchronously via onOpsProcessUpdated trigger.
       return result;
     } catch (err) {
       console.error('opsProcessing submitTagging failed', err);
@@ -3689,31 +3941,60 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
         const nextStatus = nextIndex < process.steps.length ? process.steps[nextIndex] : 'done';
 
         const qualityMedia = data.qualityMedia || {};
+        const requestedBundlesRaw = data.bundles !== undefined ? data.bundles : qualityMedia.bundles;
+        const requestedBundles = Number(requestedBundlesRaw);
+        const hasRequestedBundles = Number.isInteger(requestedBundles) && requestedBundles >= 1 && requestedBundles <= 500;
+
         const siblingCount = process.siblingCount || 1;
         const parentId = process.parentOrderId || realOrderId;
-        let allProcessesSnap = null;
+        const pkgAssigneeUidForLookup = stage.assignee || (!stage.assigneeName ? auth.uid : null);
+        const [allProcessesSnap, pkgAssigneeStaffSnap] = await Promise.all([
+          siblingCount > 1
+            ? tx.get(db.collection('ops_process').where('parentOrderId', '==', parentId))
+            : Promise.resolve(null),
+          pkgAssigneeUidForLookup
+            ? tx.get(db.doc(`ops_staff/${pkgAssigneeUidForLookup}`))
+            : Promise.resolve(null),
+        ]);
+        const resolvedPkgAssigneeName = stage.assigneeName || (pkgAssigneeStaffSnap && pkgAssigneeStaffSnap.exists ? (pkgAssigneeStaffSnap.data().name || '') : '');
+
         let allDone = false;
-        if (siblingCount > 1) {
-          allProcessesSnap = await tx.get(
-            db.collection('ops_process').where('parentOrderId', '==', parentId)
-          );
-          if (nextStatus === 'done') {
-            allDone = allProcessesSnap.docs.every(d => {
-              if (d.id === processRef.id) return true;
-              return d.data().status === 'done';
-            });
-          }
+        if (siblingCount > 1 && nextStatus === 'done') {
+          allDone = allProcessesSnap.docs.every(d => {
+            if (d.id === processRef.id) return true;
+            return d.data().status === 'done';
+          });
         }
+
+        // Support optional bundles directly inside completePackaging (generates bundleLabels in 1 callable)
+        let generatedBundleFields = {};
+        let generatedLabels = null;
+        if (hasRequestedBundles) {
+          const existingLabels = Array.isArray(stage.bundleLabels) ? stage.bundleLabels : [];
+          generatedLabels = existingLabels.length === requestedBundles
+            ? existingLabels
+            : generateBundleLabels(orderId, requestedBundles);
+          generatedBundleFields = {
+            bundleCount: requestedBundles,
+            bundleLabels: generatedLabels,
+            bundleLabelsPrintedAt: stage.bundleLabelsPrintedAt || now,
+          };
+        }
+
+        const mergedQualityProof = hasRequestedBundles
+          ? { ...qualityMedia, bundles: qualityMedia.bundles ?? requestedBundles }
+          : qualityMedia;
 
         const updatedStages = {
           ...(process.stages || {}),
           packaging: {
             ...stage,
+            ...generatedBundleFields,
             completedAt,
             durationMs,
             acceptToCompleteMin,
             startToCompleteMin,
-            qualityProof: qualityMedia,
+            qualityProof: mergedQualityProof,
           },
         };
         
@@ -3723,15 +4004,11 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
           status: nextStatus,
         });
 
-        // Clear activeHelperTask for the helper who completed packaging
-        if (stage.assignee) {
-          try {
-            tx.update(db.doc(`ops_staff/${stage.assignee}`), {
-              activeHelperTask: admin.firestore.FieldValue.delete()
-            });
-          } catch (e) {
-            console.warn('Could not clear activeHelperTask on staff doc', e);
-          }
+        // Clear activeHelperTask for the helper who completed packaging (guarded against missing ops_staff doc)
+        if (stage.assignee && pkgAssigneeStaffSnap && pkgAssigneeStaffSnap.exists) {
+          tx.update(db.doc(`ops_staff/${stage.assignee}`), {
+            activeHelperTask: admin.firestore.FieldValue.delete()
+          });
         }
 
         // Dual-write to ops_stage_metrics for permanent historical tracking
@@ -3753,7 +4030,7 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
           loadIndex: process.loadIndex || 1,
           loadCount: process.loadCount || process.siblingCount || 1,
           assignee: stage.assignee || auth.uid,
-          assigneeName: stage.assigneeName || name,
+          assigneeName: resolvedPkgAssigneeName,
           acceptedAt: stage.acceptedAt || stage.startedAt || completedAt,
           startedAt: stage.startedAt || completedAt,
           completedAt,
@@ -3788,15 +4065,15 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
           }
         }
 
-        return { ok: true, currentIndex: nextIndex, status: nextStatus };
+        return {
+          ok: true,
+          currentIndex: nextIndex,
+          status: nextStatus,
+          ...(generatedLabels ? { bundleCount: requestedBundles, bundleLabels: generatedLabels } : {}),
+        };
       });
 
-      try {
-        await drainWaitingOpsQueues();
-      } catch (drainErr) {
-        console.error(`[completePackaging] drainWaitingOpsQueues failed:`, drainErr);
-      }
-
+      // Queue draining runs asynchronously via onOpsProcessUpdated trigger.
       return result;
     } catch (err) {
       console.error('opsProcessing completePackaging failed', err);
@@ -3807,9 +4084,8 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
   if (action === 'markChemicalAdded') {
     const chemical = data.chemical;
     if (chemical !== 'detergent' && chemical !== 'softener') return { ok: false, error: 'invalid_input' };
-    const ps = await processRef.get();
-    if (!ps.exists) return { ok: false, error: 'not_found' };
-    const process = ps.data();
+    if (!processSnap.exists) return { ok: false, error: 'not_found' };
+    const process = processSnap.data();
     const cur = process.steps && process.steps[process.currentIndex];
     if (cur !== 'getting_washed') return { ok: false, error: 'invalid_state' };
     const field = chemical === 'detergent' ? 'stages.getting_washed.detergentAddedAt' : 'stages.getting_washed.softenerAddedAt';
@@ -3825,9 +4101,8 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
     if (phase === 'hands_on' && step !== 'tagging' && step !== 'packaging') {
       return { ok: false, error: 'invalid_input' };
     }
-    const ps = await processRef.get();
-    if (!ps.exists) return { ok: true, status: 'not_found', phase, step };
-    const p = ps.data();
+    if (!processSnap.exists) return { ok: true, status: 'not_found', phase, step };
+    const p = processSnap.data();
     const steps = Array.isArray(p.steps) ? p.steps : [];
     const cur = steps[p.currentIndex];
     if (cur !== step) {
@@ -3890,11 +4165,11 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
       return { ok: false, error: 'invalid_input', message: 'At least one photo or video is required.' };
     }
 
-    const ps = processSnap.exists ? processSnap : await processRef.get();
+    const ps = processSnap;
     if (!ps.exists) return { ok: false, error: 'not_found' };
     const proc = ps.data();
 
-    const staffSnap = await db.doc(`ops_staff/${auth.uid}`).get();
+    const staffSnap = callerStaffSnap || await db.doc(`ops_staff/${auth.uid}`).get();
     const staffName = staffSnap.exists ? (staffSnap.data().name || '') : '';
 
     const report = {
@@ -3930,22 +4205,65 @@ exports.opsProcessing = onCall({ cors: true, invoker: 'public' }, async (request
     console.error('opsProcessing unhandled error:', outerErr);
     return { ok: false, error: 'server_error', message: outerErr?.message || String(outerErr) };
   }
+}
+
+exports.opsProcessing = onCall(LEGACY_CALLABLE_OPTS, handleOpsProcessing);
+exports.opsProcessingAsia = onCall(ASIA_HOT_CALLABLE_OPTS, handleOpsProcessing);
+
+/**
+ * Async post-commit floor dispatcher in asia-south1 (decoupled from opsProcessing callables).
+ * Fires ONLY when `status` changes or a stage transitions to `startedAt`/`completedAt`
+ * (strict idempotency guard via `classifyOpsProcessUpdate` so assignment/nudge writes never loop).
+ */
+exports.onOpsProcessUpdated = onDocumentUpdated({
+  document: 'ops_process/{processId}',
+  ...ASIA_TRIGGER_OPTS,
+}, async (event) => {
+  if (!event.data) return;
+  const before = event.data.before.data();
+  const after = event.data.after.data();
+  const transition = classifyOpsProcessUpdate(before, after);
+  if (!transition.shouldAct) return;
+
+  try {
+    const sharedContext = await loadSharedOpsContext({ includeProcesses: true });
+    if (!sharedContext || sharedContext.onShiftHelpers.length === 0) return;
+
+    if (transition.assignStage) {
+      await autoAssignStage(
+        event.params.processId,
+        transition.assignStage,
+        {
+          previousAssignee: transition.previousAssignee || undefined,
+          sharedContext,
+        }
+      );
+    }
+
+    if (transition.shouldDrain) {
+      await drainWaitingOpsQueues(null, { sharedContext, quiet: true });
+    }
+  } catch (err) {
+    console.error(`[onOpsProcessUpdated] Failed async dispatch for ${event.params.processId}:`, err);
+  }
 });
 
-exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (request) => {
+async function handleSupervisorActions(request) {
   const auth = request.auth;
   if (!auth) return { ok: false, error: 'unauthorized' };
   let phone = normalizePhone(auth.token && auth.token.phone_number);
   let role = null;
 
-  const staffDoc = await db.doc(`ops_staff/${auth.uid}`).get();
+  const [staffDoc, rosterSnap] = await Promise.all([
+    db.doc(`ops_staff/${auth.uid}`).get(),
+    db.doc('config/opsStaff').get(),
+  ]);
   if (staffDoc.exists) {
     const sd = staffDoc.data();
     if (sd.role) role = sd.role;
     if (!phone && sd.phone) phone = normalizePhone(sd.phone);
   }
 
-  const rosterSnap = await db.doc('config/opsStaff').get();
   const rosterPhones = rosterSnap.exists && rosterSnap.data().phones ? rosterSnap.data().phones : {};
   if (phone && rosterPhones[phone]) {
     role = rosterPhones[phone];
@@ -3954,7 +4272,7 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
   const data = request.data || {};
   const { action, orderId, vendorId: reqVendorId } = data;
   let userId = data.userId;
-  
+
   if (role !== 'supervisor' && role !== 'admin' && !(role === 'rider' && action === 'verifyDeliveryOTP')) {
     return { ok: false, error: 'unauthorized' };
   }
@@ -4015,21 +4333,20 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
 
   if (!orderId || !action) return { ok: false, error: 'invalid_input' };
 
+  // Parallelized userId fallback lookup (1 RTT instead of 4 sequential reads)
   if (!userId) {
-    const delSnap = await db.doc(`ops_delivery_tasks/${orderId}`).get();
-    if (delSnap.exists && delSnap.data().userId) userId = delSnap.data().userId;
-  }
-  if (!userId) {
-    const taskSnap = await db.doc(`ops_tasks/${orderId}`).get();
-    if (taskSnap.exists && taskSnap.data().userId) userId = taskSnap.data().userId;
-  }
-  if (!userId) {
-    const qSnap = await db.doc(`ops_queue/${orderId}`).get();
-    if (qSnap.exists && qSnap.data().userId) userId = qSnap.data().userId;
-  }
-  if (!userId) {
-    const procSnap = await db.doc(`ops_process/${orderId}`).get();
-    if (procSnap.exists && procSnap.data().userId) userId = procSnap.data().userId;
+    const [delSnap, taskSnapPre, qSnap, procSnap] = await Promise.all([
+      db.doc(`ops_delivery_tasks/${orderId}`).get(),
+      db.doc(`ops_tasks/${orderId}`).get(),
+      db.doc(`ops_queue/${orderId}`).get(),
+      db.doc(`ops_process/${orderId}`).get(),
+    ]);
+    userId =
+      (delSnap.exists && delSnap.data().userId) ||
+      (taskSnapPre.exists && taskSnapPre.data().userId) ||
+      (qSnap.exists && qSnap.data().userId) ||
+      (procSnap.exists && procSnap.data().userId) ||
+      null;
   }
   if (!userId) {
     try {
@@ -4047,23 +4364,67 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
   }
 
   if (!userId) return { ok: false, error: 'invalid_input' };
-  
+
   const orderRef = db.doc(`users/${userId}/orders/${orderId}`);
+  const taskRef = db.doc(`ops_tasks/${orderId}`);
+  const queueRef = db.doc(`ops_queue/${orderId}`);
+  const delTaskRef = db.doc(`ops_delivery_tasks/${orderId}`);
   const now = admin.firestore.Timestamp.now();
+
+  // Pre-compute non-transactional queries OUTSIDE db.runTransaction so locks are never held open
+  let preselectedRiderId = null;
+  let preloadedBundleInfo = null;
+  if (action === 'markOutForDelivery') {
+    const [preOrderSnap, preDelSnap] = await Promise.all([orderRef.get(), delTaskRef.get()]);
+    if (!preOrderSnap.exists) return { ok: false, error: 'not_found' };
+    const preOrder = preOrderSnap.data();
+    if (preOrder.status !== 'ready') return { ok: false, error: 'invalid_state' };
+    const orderGeo = extractGeoFromOrder(preOrder) || (preDelSnap.exists ? extractGeoFromOrder(preDelSnap.data()) : null);
+    const [selectedRider, bundleInfo] = await Promise.all([
+      selectRider(orderGeo),
+      resolveOrderBundleInfo(orderId, preOrder),
+    ]);
+    if (!selectedRider) return { ok: false, error: 'no_rider_available' };
+    preselectedRiderId = selectedRider;
+    preloadedBundleInfo = bundleInfo;
+  } else if (action === 'assignTaskToRider' && data.isDelivery) {
+    const preOrderSnap = await orderRef.get();
+    if (!preOrderSnap.exists) return { ok: false, error: 'not_found' };
+    preloadedBundleInfo = await resolveOrderBundleInfo(orderId, preOrderSnap.data());
+  }
 
   try {
     const result = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(orderRef);
+      // Parallelize ONLY the tx.get calls actually required by this action
+      const isHelperStepAction = action === 'assignStepToHelper' || action === 'unassignStep';
+      const isDeliveryOnlyAction = ['verifyDeliveryOTP', 'pickupDelivery', 'scheduleDelivery', 'unassignDelivery', 'markOutForDelivery'].includes(action);
+
+      const pRef = isHelperStepAction && typeof data.processId === 'string' && data.processId
+        ? db.doc(`ops_process/${data.processId}`)
+        : null;
+      const riderStaffRef = action === 'markOutForDelivery' && preselectedRiderId
+        ? db.doc(`ops_staff/${preselectedRiderId}`)
+        : action === 'assignTaskToRider' && data.riderId
+          ? db.doc(`ops_staff/${data.riderId}`)
+          : null;
+      const helperStaffRef = action === 'assignStepToHelper' && typeof data.helperId === 'string' && data.helperId
+        ? db.doc(`ops_staff/${data.helperId}`)
+        : null;
+
+      const [snap, taskSnap, queueSnap, delTaskSnap, pSnap, riderStaffSnap, helperStaffSnap] = await Promise.all([
+        tx.get(orderRef),
+        (!isHelperStepAction && !isDeliveryOnlyAction) ? tx.get(taskRef) : Promise.resolve(null),
+        (!isHelperStepAction && !isDeliveryOnlyAction) ? tx.get(queueRef) : Promise.resolve(null),
+        !isHelperStepAction ? tx.get(delTaskRef) : Promise.resolve(null),
+        pRef ? tx.get(pRef) : Promise.resolve(null),
+        riderStaffRef ? tx.get(riderStaffRef) : Promise.resolve(null),
+        helperStaffRef ? tx.get(helperStaffRef) : Promise.resolve(null),
+      ]);
+
       if (!snap.exists) return { ok: false, error: 'not_found' };
       const order = snap.data();
 
-      // Ensure all reads happen before any writes
-      const taskSnap = await tx.get(db.doc(`ops_tasks/${orderId}`));
-      const queueSnap = await tx.get(db.doc(`ops_queue/${orderId}`));
-      const delTaskRef = db.doc(`ops_delivery_tasks/${orderId}`);
-      const delTaskSnap = await tx.get(delTaskRef);
-
-      const vendorId = reqVendorId || order.vendorId || (taskSnap.exists && taskSnap.data().vendorId) || 'default';
+      const vendorId = reqVendorId || order.vendorId || (taskSnap && taskSnap.exists && taskSnap.data().vendorId) || 'default';
       const vendorRef = db.doc(`vendors/${vendorId}/orders/${orderId}`);
 
       if (action === 'cancelOrder') {
@@ -4078,26 +4439,26 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
         };
         tx.update(orderRef, updateData);
         tx.set(vendorRef, updateData, { merge: true });
-        
+
         // Cleanup ops task/queue and delivery task
-        if (taskSnap.exists) {
-          tx.update(db.doc(`ops_tasks/${orderId}`), { status: 'cancelled', cancelledAt: now });
+        if (taskSnap && taskSnap.exists) {
+          tx.update(taskRef, { status: 'cancelled', cancelledAt: now });
         }
-        if (queueSnap.exists) {
-          tx.delete(db.doc(`ops_queue/${orderId}`));
+        if (queueSnap && queueSnap.exists) {
+          tx.delete(queueRef);
         }
         // Clean up delivery task if one exists
-        if (delTaskSnap.exists) {
+        if (delTaskSnap && delTaskSnap.exists) {
           tx.delete(delTaskRef);
         }
-        
-        return { ok: true, status: 'cancelled' };
+
+        return { ok: true, status: 'cancelled', _vendorId: vendorId };
       }
 
       if (action === 'reschedulePickup') {
         const { date, time } = data;
         if (!date || !time) return { ok: false, error: 'invalid_input' };
-        
+
         if (order.status !== 'placed' && order.status !== 'confirmed') {
           return { ok: false, error: 'invalid_state' };
         }
@@ -4113,13 +4474,13 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
         };
         tx.update(orderRef, updateData);
         tx.set(vendorRef, updateData, { merge: true });
-        
+
         // Also update ops task if it exists, and clear manualHold on reschedule
-        if (taskSnap.exists) {
-          tx.update(db.doc(`ops_tasks/${orderId}`), { pickupSlot: updateData.pickupDetails });
-        } else if (queueSnap.exists) {
+        if (taskSnap && taskSnap.exists) {
+          tx.update(taskRef, { pickupSlot: updateData.pickupDetails });
+        } else if (queueSnap && queueSnap.exists) {
           const qData = queueSnap.data() || {};
-          tx.update(db.doc(`ops_queue/${orderId}`), {
+          tx.update(queueRef, {
             pickupSlot: updateData.pickupDetails,
             manualHold: false,
             ...(qData.status === 'manual_hold' ? { status: 'scheduled' } : {}),
@@ -4132,7 +4493,7 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
       if (action === 'scheduleDelivery') {
         const { date, time } = data;
         if (!date || !time) return { ok: false, error: 'invalid_input' };
-        
+
         const updateData = {
           deliveryDate: date,
           deliveryTime: time,
@@ -4144,7 +4505,7 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
         tx.set(vendorRef, updateData, { merge: true });
 
         // Also update the delivery task if it exists (delTaskSnap read at top) and clear manualHold
-        if (delTaskSnap.exists) {
+        if (delTaskSnap && delTaskSnap.exists) {
           const dData = delTaskSnap.data() || {};
           tx.update(delTaskRef, {
             deliveryDate: date,
@@ -4162,18 +4523,12 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
         const deliveryDate = order.deliveryDate || new Date().toISOString().split('T')[0];
         const deliveryTime = order.deliveryTime || 'Immediate';
 
-        // Assign a rider & read rider details BEFORE any transaction writes
-        const orderGeo = extractGeoFromOrder(order) || (delTaskSnap.exists ? extractGeoFromOrder(delTaskSnap.data()) : null);
-        const assignee = await selectRider(orderGeo);
+        const assignee = preselectedRiderId;
         if (!assignee) return { ok: false, error: 'no_rider_available' };
-        const [rStaffSnap, bundleInfo] = await Promise.all([
-          tx.get(db.doc(`ops_staff/${assignee}`)),
-          resolveOrderBundleInfo(orderId, order),
-        ]);
-        const rStaffData = rStaffSnap.exists ? rStaffSnap.data() : null;
+        const rStaffData = riderStaffSnap && riderStaffSnap.exists ? riderStaffSnap.data() : null;
         const rName = rStaffData?.name || 'SpinZo Delivery Partner';
         const rPhone = rStaffData?.phone || '';
-        const { bundleCount, bundleLabels } = bundleInfo;
+        const { bundleCount, bundleLabels } = preloadedBundleInfo || { bundleCount: 1, bundleLabels: [] };
 
         const orderUpdate = {
           status: 'out_for_delivery',
@@ -4194,7 +4549,7 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
         // Update delivery task to 'out_for_delivery' (parity with assignTaskToRider)
         const isExpress = isOrderExpress(order);
         const total = (order && (order.totalAmount || (order.billDetails && order.billDetails.total) || order.cartTotal)) || 0;
-        if (delTaskSnap.exists) {
+        if (delTaskSnap && delTaskSnap.exists) {
           const existingDel = delTaskSnap.data() || {};
           tx.update(delTaskRef, {
             assignee,
@@ -4267,10 +4622,10 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
 
       if (action === 'pickupDelivery') {
         if (order.status !== 'ready') return { ok: false, error: 'invalid_state' };
-        if (role === 'rider' && delTaskSnap.exists && delTaskSnap.data().assignee !== auth.uid) {
+        if (role === 'rider' && delTaskSnap && delTaskSnap.exists && delTaskSnap.data().assignee !== auth.uid) {
           return { ok: false, error: 'unauthorized' };
         }
-        
+
         const updateData = {
           status: 'out_for_delivery',
           outForDeliveryAt: now,
@@ -4279,7 +4634,7 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
         tx.update(orderRef, updateData);
         tx.set(vendorRef, updateData, { merge: true });
 
-        if (delTaskSnap.exists) {
+        if (delTaskSnap && delTaskSnap.exists) {
           tx.update(delTaskRef, { status: 'out_for_delivery', pickedUpAt: now });
         }
         return { ok: true, status: 'out_for_delivery' };
@@ -4287,7 +4642,7 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
 
       if (action === 'verifyDeliveryOTP') {
         if (order.status !== 'out_for_delivery') return { ok: false, error: 'invalid_state' };
-        if (role === 'rider' && delTaskSnap.exists && delTaskSnap.data().assignee !== auth.uid) {
+        if (role === 'rider' && delTaskSnap && delTaskSnap.exists && delTaskSnap.data().assignee !== auth.uid) {
           return { ok: false, error: 'unauthorized' };
         }
         const { otp, proofUrl, allowUnpaidDelivery } = data;
@@ -4318,9 +4673,9 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
         tx.set(vendorRef, updateData, { merge: true });
 
         // Update delivery task (delTaskSnap/delTaskRef read at top)
-        if (delTaskSnap.exists) {
-          tx.update(delTaskRef, { 
-            status: 'delivered', 
+        if (delTaskSnap && delTaskSnap.exists) {
+          tx.update(delTaskRef, {
+            status: 'delivered',
             deliveredAt: now,
             ...(proofUrl ? { proofUrl } : {})
           });
@@ -4333,20 +4688,29 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
         const { riderId, isDelivery } = data;
         if (!riderId) return { ok: false, error: 'invalid_input' };
 
+        const rStaffData = riderStaffSnap && riderStaffSnap.exists ? riderStaffSnap.data() : null;
+        const rName = rStaffData?.name || (isDelivery ? 'SpinZo Delivery Partner' : 'SpinZo Pickup Partner');
+        const rPhone = rStaffData?.phone || '';
+
         if (isDelivery) {
           if (order.status !== 'ready' && order.status !== 'out_for_delivery') {
             return { ok: false, error: 'invalid_state' };
           }
           const deliveryDate = order.deliveryDate || new Date().toISOString().split('T')[0];
           const deliveryTime = order.deliveryTime || 'Immediate';
-          const { bundleCount, bundleLabels } = await resolveOrderBundleInfo(orderId, order);
-          
+          const { bundleCount, bundleLabels } = preloadedBundleInfo || { bundleCount: 1, bundleLabels: [] };
+
+          // Write ALL delivery rider fields atomically in ONE tx write (no duplicate post-tx write & no undefined vendorId crash)
           const updateData = {
             status: 'out_for_delivery',
             outForDeliveryAt: now,
             updatedAt: now,
             deliveryRiderId: riderId,
+            deliveryRiderName: rName,
+            deliveryRiderPhone: rPhone,
+            deliveryRider: { id: riderId, name: rName, phone: rPhone },
             riderId: riderId,
+            riderName: rName,
             manualDeliveryHold: admin.firestore.FieldValue.delete(),
             ...(!order.deliveryDate || !order.deliveryTime ? { deliveryDate, deliveryTime, deliveryScheduledAt: now } : {}),
           };
@@ -4356,7 +4720,7 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
           const total = (order && (order.totalAmount || (order.billDetails && order.billDetails.total) || order.cartTotal)) || 0;
           const isExpress = isOrderExpress(order);
 
-          if (delTaskSnap.exists) {
+          if (delTaskSnap && delTaskSnap.exists) {
             const existingDel = delTaskSnap.data() || {};
             tx.update(delTaskRef, {
               assignee: riderId,
@@ -4409,20 +4773,42 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
               assignedAt: now, createdAt: now,
             });
           }
-          return { ok: true, status: 'out_for_delivery' };
+          return {
+            ok: true,
+            status: 'out_for_delivery',
+            _assignRiderFcm: {
+              staffId: riderId,
+              isDelivery: true,
+              customerName: order.customerName || order.userName || '',
+              address: pickupAddressFromOrder(order),
+              slot: `${deliveryDate || ''} ${deliveryTime || ''}`.trim(),
+              isInstant: false,
+              tokenNumber: order.tokenNumber || '',
+              tokensMap: order.tokens || null,
+            },
+          };
         } else {
           // Pickup assignment
           if (order.status !== 'placed' && order.status !== 'confirmed') {
             return { ok: false, error: 'invalid_state' };
           }
-          
-          tx.update(orderRef, { riderId: riderId, manualHold: admin.firestore.FieldValue.delete(), updatedAt: now });
-          tx.set(vendorRef, { riderId: riderId, manualHold: admin.firestore.FieldValue.delete(), updatedAt: now }, { merge: true });
+
+          // Write ALL pickup rider fields atomically in ONE tx write (no duplicate post-tx write & no undefined vendorId crash)
+          const pickupOrderPatch = {
+            riderId: riderId,
+            riderName: rName,
+            riderPhone: rPhone,
+            pickupRider: { id: riderId, name: rName, phone: rPhone },
+            manualHold: admin.firestore.FieldValue.delete(),
+            updatedAt: now,
+          };
+          tx.update(orderRef, pickupOrderPatch);
+          tx.set(vendorRef, pickupOrderPatch, { merge: true });
 
           const total = (order && (order.totalAmount || (order.billDetails && order.billDetails.total) || order.cartTotal)) || 0;
           const isExpress = isOrderExpress(order);
-          if (taskSnap.exists) {
-            tx.update(db.doc(`ops_tasks/${orderId}`), {
+          if (taskSnap && taskSnap.exists) {
+            tx.update(taskRef, {
               assignee: riderId,
               assignedBy: auth.uid,
               assignedAt: now,
@@ -4432,9 +4818,9 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
               fcmSent: true,
               acceptedAt: admin.firestore.FieldValue.delete(),
             });
-          } else if (queueSnap.exists) {
+          } else if (queueSnap && queueSnap.exists) {
             const qData = queueSnap.data();
-            tx.set(db.doc(`ops_tasks/${orderId}`), {
+            tx.set(taskRef, {
               ...qData,
               orderId,
               userId,
@@ -4456,10 +4842,10 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
               latitude: extractLatitudeFromOrder(qData) || extractLatitudeFromOrder(order) || null,
               longitude: extractLongitudeFromOrder(qData) || extractLongitudeFromOrder(order) || null,
             });
-            tx.delete(db.doc(`ops_queue/${orderId}`));
+            tx.delete(queueRef);
           } else {
             // Manual pickup assignment with no existing task/queue — create one.
-            tx.set(db.doc(`ops_tasks/${orderId}`), {
+            tx.set(taskRef, {
               orderId, userId, vendorId, assignee: riderId, assignedBy: auth.uid, status: 'assigned',
               manualHold: false,
               isExpress,
@@ -4482,7 +4868,24 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
               assignedAt: now, createdAt: now,
             });
           }
-          return { ok: true, status: 'assigned' };
+          const isInstant = Boolean(order.pickupDetails && order.pickupDetails.isInstant);
+          const slot = (order.pickupDetails && order.pickupDetails.type === 'instant')
+            ? 'Instant Pickup'
+            : (order.pickupDetails && order.pickupDetails.scheduledTime) || '';
+          return {
+            ok: true,
+            status: 'assigned',
+            _assignRiderFcm: {
+              staffId: riderId,
+              isDelivery: false,
+              customerName: order.customerName || order.userName || '',
+              address: pickupAddressFromOrder(order),
+              slot,
+              isInstant,
+              tokenNumber: order.tokenNumber || '',
+              tokensMap: order.tokens || null,
+            },
+          };
         }
       }
 
@@ -4500,19 +4903,19 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
         tx.set(vendorRef, clearPickupRiderFields, { merge: true });
 
         // Move the pickup out of a rider's queue and hold it from auto-assignment until supervisor assigns/reschedules.
-        const prevTask = taskSnap.exists ? (taskSnap.data() || {}) : {};
-        if (taskSnap.exists) {
-          tx.delete(db.doc(`ops_tasks/${orderId}`));
+        const prevTask = taskSnap && taskSnap.exists ? (taskSnap.data() || {}) : {};
+        if (taskSnap && taskSnap.exists) {
+          tx.delete(taskRef);
         }
-        if (queueSnap.exists) {
-          tx.update(db.doc(`ops_queue/${orderId}`), {
+        if (queueSnap && queueSnap.exists) {
+          tx.update(queueRef, {
             status: 'manual_hold',
             manualHold: true,
             unassignedAt: now,
             unassignedBy: auth.uid,
           });
         } else {
-          tx.set(db.doc(`ops_queue/${orderId}`), {
+          tx.set(queueRef, {
             orderId, userId, vendorId, status: 'manual_hold',
             manualHold: true,
             unassignedAt: now,
@@ -4561,7 +4964,7 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
         tx.update(orderRef, updateData);
         tx.set(vendorRef, updateData, { merge: true });
 
-        if (delTaskSnap.exists) {
+        if (delTaskSnap && delTaskSnap.exists) {
           tx.update(delTaskRef, {
             assignee: null,
             status: resetSlot ? 'awaiting_slot' : 'manual_hold',
@@ -4583,15 +4986,10 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
       }
 
       // ── Helper step assignment (mirror of rider assign/unassign, per process step) ──
-      // Only the CURRENT step's owner changes; progress (startedAt, garments, …) is kept
-      // so a half-done stage can be handed over. Unassigning returns it to the open pool
-      // where the global HelperAssignmentModal offers it to the next free helper.
       if (action === 'assignStepToHelper' || action === 'unassignStep') {
         const { processId, helperId } = data;
-        if (!processId || typeof processId !== 'string') return { ok: false, error: 'invalid_input' };
-        const pRef = db.doc(`ops_process/${processId}`);
-        const pSnap = await tx.get(pRef);
-        if (!pSnap.exists) return { ok: false, error: 'not_found' };
+        if (!processId || typeof processId !== 'string' || !pRef) return { ok: false, error: 'invalid_input' };
+        if (!pSnap || !pSnap.exists) return { ok: false, error: 'not_found' };
         const p = pSnap.data();
         const step = p.steps[p.currentIndex];
         const s = (p.stages && p.stages[step]) || {};
@@ -4631,8 +5029,7 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
         }
 
         if (!helperId || typeof helperId !== 'string') return { ok: false, error: 'invalid_input' };
-        const hSnap = await tx.get(db.doc(`ops_staff/${helperId}`));
-        const h = hSnap.exists ? hSnap.data() : null;
+        const h = helperStaffSnap && helperStaffSnap.exists ? helperStaffSnap.data() : null;
         if (!h || h.onShift !== true || h.role === 'rider') return { ok: false, error: 'helper_unavailable' };
 
         // acceptedAt is cleared so the new helper gets the popup and must acknowledge.
@@ -4658,89 +5055,63 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
           }
         }
 
-        return { ok: true, status: 'assigned' };
+        return {
+          ok: true,
+          status: 'assigned',
+          _assignStepFcm: {
+            staffId: helperId,
+            orderId: p.orderId || processId,
+            customerName: p.customerName || order.customerName || order.userName || '',
+            step,
+            tokenNumber: p.tokenNumber || order.tokenNumber || '',
+            tokensMap: p.tokens || order.tokens || null,
+          },
+        };
       }
 
       return { ok: false, error: 'invalid_action' };
     });
-    if (result.ok && action === 'assignStepToHelper') {
+
+    const resolvedVendorId = result._vendorId || reqVendorId || 'default';
+    if (result._vendorId !== undefined) delete result._vendorId;
+
+    if (result.ok && action === 'assignStepToHelper' && result._assignStepFcm) {
+      const stepFcm = result._assignStepFcm;
+      delete result._assignStepFcm;
       try {
-        const { processId, helperId } = data;
-        const pSnap = await db.doc(`ops_process/${processId}`).get();
-        if (pSnap.exists) {
-          const p = pSnap.data();
-          const currentStep = (p.steps && p.steps[p.currentIndex]) || '';
-          const tokInfo = await resolveProcessTokenFallback(p);
-          await sendFCMOrderAssignment({
-            staffId: helperId,
-            orderId: p.orderId || processId,
-            taskType: 'step',
-            customerName: p.customerName || '',
-            step: currentStep,
-            stepName: currentStep,
-            assignedBySupervisor: true,
-            isSupervisorOverride: true,
-            tokenNumber: tokInfo.tokenNumber,
-            tokensMap: tokInfo.tokensMap,
-          });
-        }
+        await sendFCMOrderAssignment({
+          staffId: stepFcm.staffId,
+          orderId: stepFcm.orderId,
+          taskType: 'step',
+          customerName: stepFcm.customerName,
+          step: stepFcm.step,
+          stepName: stepFcm.step,
+          assignedBySupervisor: true,
+          isSupervisorOverride: true,
+          tokenNumber: stepFcm.tokenNumber,
+          tokensMap: stepFcm.tokensMap,
+        });
       } catch (err) {
         console.error('assignStepToHelper FCM push error', err);
       }
     }
 
-    if (result.ok && action === 'assignTaskToRider') {
+    if (result.ok && action === 'assignTaskToRider' && result._assignRiderFcm) {
+      const rf = result._assignRiderFcm;
+      delete result._assignRiderFcm;
       try {
-        const { riderId, isDelivery } = data;
-
-        // Fetch staff details to denormalize rider name and phone onto the order doc
-        const staffSnap = await db.doc(`ops_staff/${riderId}`).get();
-        const staffData = staffSnap.exists ? staffSnap.data() : null;
-        const rName = staffData?.name || (isDelivery ? 'SpinZo Delivery Partner' : 'SpinZo Pickup Partner');
-        const rPhone = staffData?.phone || '';
-
-        if (userId) {
-          const patch = isDelivery
-            ? {
-                deliveryRiderId: riderId,
-                deliveryRiderName: rName,
-                deliveryRiderPhone: rPhone,
-                deliveryRider: { id: riderId, name: rName, phone: rPhone },
-                riderName: rName,
-              }
-            : {
-                riderId: riderId,
-                riderName: rName,
-                riderPhone: rPhone,
-                pickupRider: { id: riderId, name: rName, phone: rPhone },
-              };
-          await db.doc(`users/${userId}/orders/${orderId}`).set(patch, { merge: true });
-          const vId = vendorId || 'default';
-          await db.doc(`vendors/${vId}/orders/${orderId}`).set(patch, { merge: true });
-        }
-
-        const oSnap = userId ? await db.doc(`users/${userId}/orders/${orderId}`).get() : null;
-        const oData = oSnap && oSnap.exists ? oSnap.data() : {};
-        const addr = pickupAddressFromOrder(oData);
-        const custName = oData.customerName || oData.userName || '';
-        const isInstant = !isDelivery && Boolean(oData.pickupDetails && oData.pickupDetails.isInstant);
-        const slot = isDelivery
-          ? `${oData.deliveryDate || ''} ${oData.deliveryTime || ''}`.trim()
-          : (oData.pickupDetails && oData.pickupDetails.type === 'instant')
-            ? 'Instant Pickup'
-            : (oData.pickupDetails && oData.pickupDetails.scheduledTime) || '';
         await sendFCMOrderAssignment({
-          staffId: riderId,
+          staffId: rf.staffId,
           orderId,
-          taskType: isDelivery ? 'delivery' : (isInstant ? 'Instant Pickup' : 'Pickup'),
-          customerName: custName,
-          address: addr,
-          slot,
-          isInstant,
+          taskType: rf.isDelivery ? 'delivery' : (rf.isInstant ? 'Instant Pickup' : 'Pickup'),
+          customerName: rf.customerName,
+          address: rf.address,
+          slot: rf.slot,
+          isInstant: rf.isInstant,
           assignedBySupervisor: true,
           isSupervisorOverride: true,
-          tokenNumber: oData.tokenNumber || '',
-          tokensMap: oData.tokens || null,
+          tokenNumber: rf.tokenNumber,
+          tokensMap: rf.tokensMap,
         });
       } catch (err) {
         console.error('assignTaskToRider FCM push error', err);
@@ -4773,7 +5144,7 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
     // it requires a collection query by parentOrderId).
     if (result.ok && action === 'cancelOrder') {
       try {
-        await deleteProcessDocs(orderId, userId, reqVendorId || 'default');
+        await deleteProcessDocs(orderId, userId, resolvedVendorId);
       } catch (err) {
         console.error(`supervisorActions: process cleanup failed for ${orderId}`, err);
       }
@@ -4784,20 +5155,25 @@ exports.supervisorActions = onCall({ cors: true, invoker: 'public' }, async (req
     console.error('supervisorActions failed', err);
     return { ok: false, error: 'server_error' };
   }
-});
+}
+
+exports.supervisorActions = onCall(LEGACY_CALLABLE_OPTS, handleSupervisorActions);
+exports.supervisorActionsAsia = onCall(ASIA_CALLABLE_OPTS, handleSupervisorActions);
 
 // Universal safety net: fires whenever an ops_tasks is written/assigned to a rider
-exports.onOpsTaskWritten = onDocumentWritten('ops_tasks/{orderId}', async (event) => {
+exports.onOpsTaskWritten = onDocumentWritten({ document: 'ops_tasks/{orderId}', ...ASIA_TRIGGER_OPTS }, async (event) => {
   if (!event.data) return;
   const before = event.data.before ? event.data.before.data() : null;
   const after = event.data.after ? event.data.after.data() : null;
   if (!after) return; // deleted
 
   let enrichedAfter = after;
+  let fetchedOrderData = null;
 
   // Auto-heal missing customer details directly onto ops_tasks WITHOUT suppressing FCM:
+  // Note: check `typeof after.totalAmount !== 'number'` so ₹0 credit/subscription orders don't re-trigger auto-heal!
   const hasItems = Array.isArray(after.items) && after.items.length > 0;
-  if (!after.customerName || !after.customerPhone || !after.pickupAddress || !hasItems || !after.latitude || !after.longitude || !after.totalAmount || !after.billDetails) {
+  if (!after.customerName || !after.customerPhone || !after.pickupAddress || !hasItems || !after.latitude || !after.longitude || typeof after.totalAmount !== 'number' || !after.billDetails) {
     try {
       const orderId = event.params.orderId;
       let userId = after.userId;
@@ -4814,13 +5190,16 @@ exports.onOpsTaskWritten = onDocumentWritten('ops_tasks/{orderId}', async (event
         }
       }
       if (order) {
+        fetchedOrderData = order;
         const total = (order.totalAmount || (order.billDetails && order.billDetails.total) || order.cartTotal) || 0;
         const patch = {};
         if (!after.customerName) patch.customerName = order.customerName || order.userName || '';
         if (!after.customerPhone) patch.customerPhone = order.customerPhone || order.userPhone || '';
         if (!after.pickupAddress) patch.pickupAddress = pickupAddressFromOrder(order);
         if (!hasItems && Array.isArray(order.items) && order.items.length > 0) patch.items = order.items;
-        if ((!after.totalAmount || typeof after.totalAmount !== 'number') && total > 0) patch.totalAmount = total;
+        if (typeof after.totalAmount !== 'number' || (after.totalAmount === 0 && total > 0)) {
+          if (typeof total === 'number') patch.totalAmount = total;
+        }
         if (!after.billDetails && order.billDetails) patch.billDetails = order.billDetails;
         if (!after.paymentStatus) patch.paymentStatus = order.paymentStatus || order.paymentMethod || 'pending';
         if (!after.paymentMode) patch.paymentMode = order.paymentMode || order.paymentMethod || '';
@@ -4879,21 +5258,29 @@ exports.onOpsTaskWritten = onDocumentWritten('ops_tasks/{orderId}', async (event
     });
   }
 
-  // Dual-write assigned pickup rider details to customer's order doc for real-time tracking
+  // Dual-write assigned pickup rider details to customer's order doc ONLY if not already matching
+  // (eliminates duplicate writes & double customer-app v1 function triggers)
   if (newAssignee && newAssignee !== oldAssignee) {
     try {
-      const staffSnap = await db.doc(`ops_staff/${newAssignee}`).get();
-      const staffData = staffSnap.exists ? staffSnap.data() : null;
-      const rName = staffData?.name || 'SpinZo Pickup Partner';
-      const rPhone = staffData?.phone || '';
       const uid = enrichedAfter.userId;
       if (uid) {
-        await db.doc(`users/${uid}/orders/${event.params.orderId}`).set({
-          riderId: newAssignee,
-          riderName: rName,
-          riderPhone: rPhone,
-          pickupRider: { id: newAssignee, name: rName, phone: rPhone },
-        }, { merge: true });
+        const orderRef = db.doc(`users/${uid}/orders/${event.params.orderId}`);
+        const [staffSnap, orderSnap] = await Promise.all([
+          db.doc(`ops_staff/${newAssignee}`).get(),
+          fetchedOrderData ? Promise.resolve(null) : orderRef.get(),
+        ]);
+        const staffData = staffSnap.exists ? staffSnap.data() : null;
+        const rName = staffData?.name || 'SpinZo Pickup Partner';
+        const rPhone = staffData?.phone || '';
+        const currentOrder = fetchedOrderData || (orderSnap && orderSnap.exists ? orderSnap.data() : null);
+        if (needsPickupRiderOrderSync(currentOrder, newAssignee, rName, rPhone)) {
+          await orderRef.set({
+            riderId: newAssignee,
+            riderName: rName,
+            riderPhone: rPhone,
+            pickupRider: { id: newAssignee, name: rName, phone: rPhone },
+          }, { merge: true });
+        }
       }
     } catch (rSyncErr) {
       console.warn('onOpsTaskWritten sync rider to order error:', rSyncErr);
@@ -4901,33 +5288,49 @@ exports.onOpsTaskWritten = onDocumentWritten('ops_tasks/{orderId}', async (event
   }
 });
 
-// One-shot HTTP endpoint to heal and enrich all active ops_tasks immediately
-exports.healOpsTasks = onRequest({ cors: true, invoker: 'public' }, async (req, res) => {
+// Privileged admin/supervisor HTTP endpoint to heal active ops_tasks (requires Firebase Auth Bearer ID token)
+exports.healOpsTasks = onRequest({ ...ASIA_TRIGGER_OPTS, cors: true, invoker: 'public' }, async (req, res) => {
   try {
-    // 1. Get all riders
-    const ridersSnap = await db.collection('ops_staff').where('role', '==', 'rider').get();
-    const riderIds = ridersSnap.docs.map(d => d.id);
-    
-    // Also include any other staff uids found
-    const allStaffSnap = await db.collection('ops_staff').get();
-    const allStaffIds = allStaffSnap.docs.map(d => d.id);
+    const idToken = extractBearerToken(req.headers && (req.headers.authorization || req.headers.Authorization));
+    if (!idToken) {
+      return res.status(401).json({ ok: false, error: 'unauthenticated' });
+    }
+
+    let decodedToken;
+    try {
+      decodedToken = await admin.auth().verifyIdToken(idToken);
+    } catch (authErr) {
+      return res.status(401).json({ ok: false, error: 'invalid_token' });
+    }
+
+    const [rosterSnap, adminPhonesSnap, staffSnap] = await Promise.all([
+      db.doc('config/opsStaff').get(),
+      db.doc('config/adminPhones').get(),
+      decodedToken.uid ? db.doc(`ops_staff/${decodedToken.uid}`).get() : Promise.resolve(null),
+    ]);
+    const authorized = isAuthorizedAdminOrSupervisor({
+      decodedToken,
+      rosterPhones: rosterSnap.exists && rosterSnap.data().phones ? rosterSnap.data().phones : {},
+      adminPhonesDoc: adminPhonesSnap.exists ? adminPhonesSnap.data() : null,
+      staffDocData: staffSnap && staffSnap.exists ? staffSnap.data() : null,
+    });
+    if (!authorized) {
+      return res.status(403).json({ ok: false, error: 'forbidden' });
+    }
 
     const tasksToHeal = new Map();
 
-    // Query tasks assigned to each staff member
-    for (const uid of allStaffIds) {
-      const staffTasks = await db.collection('ops_tasks').where('assignee', '==', uid).get();
-      staffTasks.forEach(d => {
-        const td = d.data();
-        if (td.status === 'pending' || td.status === 'assigned' || td.status === 'in_transit_to_store') {
-          tasksToHeal.set(d.id, { ref: d.ref, data: td });
-        }
-      });
-    }
-
-    // Also check ops_queue
-    const queueSnap = await db.collection('ops_queue').get();
-    queueSnap.forEach(d => {
+    // Query active ops_tasks directly instead of scanning lifetime history per staff member
+    const [activeTasksSnap, queueSnap] = await Promise.all([
+      db.collection('ops_tasks')
+        .where('status', 'in', ['pending', 'assigned', 'in_transit_to_store'])
+        .get(),
+      db.collection('ops_queue').get(),
+    ]);
+    activeTasksSnap.forEach((d) => {
+      tasksToHeal.set(d.id, { ref: d.ref, data: d.data() });
+    });
+    queueSnap.forEach((d) => {
       const td = d.data();
       if (td.status === 'pending') {
         tasksToHeal.set(d.id, { ref: d.ref, data: td });
@@ -4947,7 +5350,6 @@ exports.healOpsTasks = onRequest({ cors: true, invoker: 'public' }, async (req, 
         if (oSnap.exists) {
           orderData = oSnap.data();
         } else {
-          // List user orders and check by document ID (case-insensitive or matching suffix)
           const userOrdersSnap = await db.collection(`users/${targetUserId}/orders`).get();
           for (const uDoc of userOrdersSnap.docs) {
             if (uDoc.id.toLowerCase() === targetOrderId.toLowerCase() || uDoc.id.toUpperCase().endsWith(targetOrderId.toUpperCase().slice(-6))) {
@@ -4959,7 +5361,6 @@ exports.healOpsTasks = onRequest({ cors: true, invoker: 'public' }, async (req, 
       }
 
       if (!orderData) {
-        // Search vendor orders
         const vendorsSnap = await db.collection('vendors').get();
         for (const vDoc of vendorsSnap.docs) {
           const voSnap = await db.doc(`vendors/${vDoc.id}/orders/${targetOrderId}`).get();
@@ -4995,15 +5396,15 @@ exports.healOpsTasks = onRequest({ cors: true, invoker: 'public' }, async (req, 
       }
     }
 
-    res.json({ ok: true, foundPending: tasksToHeal.size, updatedCount, details });
+    return res.json({ ok: true, foundPending: tasksToHeal.size, updatedCount, details });
   } catch (err) {
     console.error('healOpsTasks error:', err);
-    res.status(500).json({ ok: false, error: err.message });
+    return res.status(500).json({ ok: false, error: err.message });
   }
 });
 
 // Universal safety net: fires whenever an ops_delivery_tasks is assigned to a rider
-exports.onDeliveryTaskWritten = onDocumentWritten('ops_delivery_tasks/{orderId}', async (event) => {
+exports.onDeliveryTaskWritten = onDocumentWritten({ document: 'ops_delivery_tasks/{orderId}', ...ASIA_TRIGGER_OPTS }, async (event) => {
   if (!event.data) return;
   const before = event.data.before ? event.data.before.data() : null;
   const after = event.data.after ? event.data.after.data() : null;
@@ -5034,21 +5435,29 @@ exports.onDeliveryTaskWritten = onDocumentWritten('ops_delivery_tasks/{orderId}'
     });
   }
 
-  // Dual-write assigned delivery rider details to customer's order doc for real-time tracking
+  // Dual-write assigned delivery rider details to customer's order doc ONLY if not already matching
+  // (eliminates duplicate writes & double customer-app v1 function triggers)
   if (newAssignee && newAssignee !== oldAssignee) {
     try {
-      const staffSnap = await db.doc(`ops_staff/${newAssignee}`).get();
-      const staffData = staffSnap.exists ? staffSnap.data() : null;
-      const dName = staffData?.name || 'SpinZo Delivery Partner';
-      const dPhone = staffData?.phone || '';
       const uid = after.userId;
       if (uid) {
-        await db.doc(`users/${uid}/orders/${event.params.orderId}`).set({
-          deliveryRiderId: newAssignee,
-          deliveryRiderName: dName,
-          deliveryRiderPhone: dPhone,
-          deliveryRider: { id: newAssignee, name: dName, phone: dPhone },
-        }, { merge: true });
+        const orderRef = db.doc(`users/${uid}/orders/${event.params.orderId}`);
+        const [staffSnap, orderSnap] = await Promise.all([
+          db.doc(`ops_staff/${newAssignee}`).get(),
+          orderRef.get(),
+        ]);
+        const staffData = staffSnap.exists ? staffSnap.data() : null;
+        const dName = staffData?.name || 'SpinZo Delivery Partner';
+        const dPhone = staffData?.phone || '';
+        const currentOrder = orderSnap.exists ? orderSnap.data() : null;
+        if (needsDeliveryRiderOrderSync(currentOrder, newAssignee, dName, dPhone)) {
+          await orderRef.set({
+            deliveryRiderId: newAssignee,
+            deliveryRiderName: dName,
+            deliveryRiderPhone: dPhone,
+            deliveryRider: { id: newAssignee, name: dName, phone: dPhone },
+          }, { merge: true });
+        }
       }
     } catch (rSyncErr) {
       console.warn('onDeliveryTaskWritten sync delivery rider to order error:', rSyncErr);

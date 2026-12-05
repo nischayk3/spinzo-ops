@@ -1,5 +1,5 @@
-import React, { useEffect, useState, useMemo } from 'react';
-import { View, Text, FlatList, ActivityIndicator, Alert, TouchableOpacity, Platform } from 'react-native';
+import React, { useEffect, useState, useMemo, useCallback, useRef } from 'react';
+import { View, Text, FlatList, ActivityIndicator, Alert, TouchableOpacity } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
 import { Package, Bike, ChevronRight } from 'lucide-react-native';
@@ -27,22 +27,22 @@ const toMs = (t: any): number => {
 
 export function DeliveriesScreen() {
   const navigation = useNavigation<any>();
-  const user = useAuthStore(state => state.user);
+  const userId = useAuthStore(state => state.user?.id);
   const activeRole = useAuthStore(state => state.activeRole);
   const myDeliveries = useOpsStaffStore(s => s.myDeliveries);
   const myTasks = useOpsStaffStore(s => s.myTasks);
   const isLoading = useOpsStaffStore(s => s.isLoading);
   const initialize = useOpsStaffStore(s => s.initialize);
+  const applyOptimisticDeliveryPatch = useOpsStaffStore(s => s.applyOptimisticDeliveryPatch);
 
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [showPickupScanner, setShowPickupScanner] = useState<string | null>(null);
 
   useEffect(() => {
-    if (user?.id) {
-      initialize(user.id);
+    if (userId) {
+      initialize(userId, activeRole || 'rider');
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id]);
+  }, [userId, activeRole, initialize]);
 
   // Compute live smart route sequence
   const smartRouteStops = useMemo(() => {
@@ -92,25 +92,116 @@ export function DeliveriesScreen() {
     });
   }, [myDeliveries, stopMap]);
 
+  const deliveriesByIdRef = useRef<Map<string, DeliveryTask>>(new Map());
+  deliveriesByIdRef.current = useMemo(() => {
+    const m = new Map<string, DeliveryTask>();
+    for (const d of activeDeliveries) {
+      m.set(d.id, d);
+      if (d.orderId) m.set(d.orderId, d);
+    }
+    return m;
+  }, [activeDeliveries]);
+
   const activeTask = activeTaskId ? myDeliveries.find(d => d.id === activeTaskId) : null;
   const isOverdue = (t: DeliveryTask) =>
     t.status === 'out_for_delivery' && toMs(t.pickedUpAt || t.assignedAt) && Date.now() - toMs(t.pickedUpAt || t.assignedAt) > OVERDUE_MS;
 
-  const handlePickupScan = async (taskId: string, _data: string) => {
-    const task = myDeliveries.find(d => d.id === taskId);
+  const handlePickupScan = useCallback((taskId: string, _data: string) => {
+    const task = deliveriesByIdRef.current.get(taskId);
     if (!task) return;
     setShowPickupScanner(null);
-    try {
-      const res = await useOpsProcessStore.getState().pickupDelivery(task.orderId);
-      if (res.ok) {
-        Alert.alert('Pickup verified', 'Order is now out for delivery.');
-      } else {
-        Alert.alert('Pickup failed', res.error || 'Could not verify pickup.');
-      }
-    } catch (e) {
-      Alert.alert('Pickup failed', 'Could not verify pickup.');
+    // 0ms optimistic transition from 'assigned' -> 'out_for_delivery'
+    const rollback = applyOptimisticDeliveryPatch(task.orderId, {
+      status: 'out_for_delivery',
+      orderStatus: 'out_for_delivery',
+    });
+    useOpsProcessStore.getState().pickupDelivery(task.orderId)
+      .then((res) => {
+        if (!res.ok) {
+          rollback();
+          Alert.alert('Pickup failed', res.error || 'Could not verify pickup.');
+        }
+      })
+      .catch(() => {
+        rollback();
+        Alert.alert('Pickup failed', 'Could not verify pickup.');
+      });
+  }, [applyOptimisticDeliveryPatch]);
+
+  const handlePrimaryById = useCallback((taskId?: string) => {
+    if (!taskId) return;
+    const task = deliveriesByIdRef.current.get(taskId);
+    if (!task) return;
+    if (task.status === 'assigned') {
+      setShowPickupScanner(task.id);
+    } else {
+      setActiveTaskId(task.id);
     }
-  };
+  }, []);
+
+  const handleSelectRouteStop = useCallback((stop: SmartRouteStop) => {
+    if (stop.type === 'pickup') {
+      navigation.navigate('Pickups');
+    } else {
+      const task = deliveriesByIdRef.current.get(stop.taskId) || deliveriesByIdRef.current.get(stop.orderId);
+      if (task) {
+        if (task.status === 'assigned') {
+          setShowPickupScanner(task.id);
+        } else {
+          setActiveTaskId(task.id);
+        }
+      }
+    }
+  }, [navigation]);
+
+  const renderDeliveryItem = useCallback(({ item: t }: { item: DeliveryTask }) => {
+    const overdue = isOverdue(t);
+    const stop = stopMap.get(t.orderId || t.id);
+    const rawAddr = t.deliveryAddress;
+    const locality = stop?.locality || extractLocality(rawAddr);
+    const total = typeof t.totalAmount === 'number' ? t.totalAmount : 0;
+    const isPaid = (t.paymentStatus || '').toLowerCase() === 'paid';
+    const unpaidAmt = total > 0 && !isPaid ? total : undefined;
+
+    return (
+      <RiderTaskCard
+        taskId={t.id}
+        type="delivery"
+        orderNumber={safeShortId(t.orderId)}
+        customerName={t.customerName}
+        customerPhone={t.customerPhone}
+        status={t.status}
+        createdAt={t.createdAt}
+        assignedAt={t.assignedAt}
+        items={t.items}
+        totalAmount={total}
+        paymentStatus={t.paymentStatus || undefined}
+        paymentMode={t.paymentMode}
+        deliveryAddress={t.deliveryAddress}
+        deliveryDate={t.deliveryDate}
+        deliveryTime={t.deliveryTime}
+        notes={t.notes}
+        tokenNumber={t.tokenNumber}
+        tokens={t.tokens}
+        lat={t.latitude}
+        lng={t.longitude}
+        bundleCount={t.bundleCount}
+        bundleLabels={t.bundleLabels}
+        stopNumber={stop?.stopNumber}
+        locality={locality}
+        loadUnits={stop?.loadUnits}
+        isUrgent={Boolean(t.isUrgent)}
+        isExpress={Boolean(t.isExpress || isExpressOrder(t))}
+        pickupNote={t.pickupNote}
+        isOverdue={Boolean(overdue)}
+        unpaidAmount={unpaidAmt}
+        onPrimary={handlePrimaryById}
+        primaryLabel={t.status === 'assigned' ? '🏬 Scan Store Handover' : '🔐 Verify Delivery OTP (4-Digit)'}
+      />
+    );
+  }, [stopMap, handlePrimaryById]);
+
+  const keyExtractor = useCallback((item: DeliveryTask) => item.id, []);
 
   const handleVerifyDelivery = async ({ otp, proofUrl, allowUnpaidDelivery }: { otp: string; proofUrl: string | null; allowUnpaidDelivery?: boolean }) => {
     if (!activeTaskId || otp.length !== 4) return false;
@@ -171,22 +262,8 @@ export function DeliveriesScreen() {
       </View>
 
       <SmartRouteSheet
-        myTasks={myTasks}
-        myDeliveries={myDeliveries}
-        onSelectTask={(stop) => {
-          if (stop.type === 'pickup') {
-            navigation.navigate('Pickups');
-          } else {
-            const task = activeDeliveries.find(d => d.id === stop.taskId || d.orderId === stop.orderId);
-            if (task) {
-              if (task.status === 'assigned') {
-                setShowPickupScanner(task.id);
-              } else {
-                setActiveTaskId(task.id);
-              }
-            }
-          }
-        }}
+        stops={smartRouteStops}
+        onSelectTask={handleSelectRouteStop}
       />
 
       {/* Pending Pickups Quick Switcher (Sleek notification strip) */}
@@ -213,65 +290,14 @@ export function DeliveriesScreen() {
 
       <FlatList
         data={activeDeliveries}
-        keyExtractor={(item) => item.id}
-        renderItem={({ item: t }) => {
-          const overdue = isOverdue(t);
-          const stop = stopMap.get(t.orderId || t.id);
-          const rawAddr = t.deliveryAddress;
-          const locality = stop?.locality || extractLocality(rawAddr);
-          const total = typeof t.totalAmount === 'number' ? t.totalAmount : 0;
-          const isPaid = (t.paymentStatus || "").toLowerCase() === "paid";
-          const unpaidAmt = total > 0 && !isPaid ? total : undefined;
-
-          return (
-            <RiderTaskCard
-              key={t.id}
-              type="delivery"
-              orderNumber={safeShortId(t.orderId)}
-              customerName={t.customerName}
-              customerPhone={t.customerPhone}
-              status={t.status}
-              createdAt={t.createdAt}
-              assignedAt={t.assignedAt}
-              items={t.items}
-              totalAmount={total}
-              paymentStatus={t.paymentStatus || undefined}
-              paymentMode={t.paymentMode}
-              deliveryAddress={t.deliveryAddress}
-              deliveryDate={t.deliveryDate}
-              deliveryTime={t.deliveryTime}
-              notes={t.notes}
-              tokenNumber={t.tokenNumber}
-              tokens={t.tokens}
-              lat={t.latitude}
-              lng={t.longitude}
-              bundleCount={t.bundleCount}
-              bundleLabels={t.bundleLabels}
-              stopNumber={stop?.stopNumber}
-              locality={locality}
-              loadUnits={stop?.loadUnits}
-              isUrgent={Boolean(t.isUrgent)}
-              isExpress={Boolean(t.isExpress || isExpressOrder(t))}
-              pickupNote={t.pickupNote}
-              isOverdue={Boolean(overdue)}
-              unpaidAmount={unpaidAmt}
-              onPrimary={() => {
-                if (t.status === "assigned") {
-                  setShowPickupScanner(t.id);
-                } else {
-                  setActiveTaskId(t.id);
-                }
-              }}
-              primaryLabel={t.status === 'assigned' ? '🏬 Scan Store Handover' : '🔐 Verify Delivery OTP (4-Digit)'}
-            />
-          );
-        }}
+        keyExtractor={keyExtractor}
+        renderItem={renderDeliveryItem}
         className="flex-1 px-4"
         contentContainerStyle={{ paddingBottom: 28 }}
         initialNumToRender={4}
         maxToRenderPerBatch={4}
         windowSize={5}
-        removeClippedSubviews={Platform.OS === 'android'}
+        removeClippedSubviews={false}
         ListEmptyComponent={
           <View className="items-center justify-center mt-20">
             <Package size={36} color="#64748B" />
@@ -281,19 +307,21 @@ export function DeliveriesScreen() {
         }
       />
 
-      <DeliveryVerification
-        visible={activeTaskId !== null}
-        onClose={() => setActiveTaskId(null)}
-        orderId={activeTask?.orderId || ''}
-        expectedBundles={activeTask?.bundleCount || 1}
-        expectedLabels={activeTask?.bundleLabels || []}
-        onVerifyDelivery={handleVerifyDelivery}
-        totalAmount={activeTask?.totalAmount || 0}
-        paymentStatus={activeTask?.paymentStatus || undefined}
-        paymentMode={activeTask?.paymentMode || undefined}
-        customerName={activeTask?.customerName || undefined}
-        isSupervisor={activeRole === 'supervisor' || activeRole === 'admin'}
-      />
+      {activeTaskId !== null && (
+        <DeliveryVerification
+          visible={true}
+          onClose={() => setActiveTaskId(null)}
+          orderId={activeTask?.orderId || ''}
+          expectedBundles={activeTask?.bundleCount || 1}
+          expectedLabels={activeTask?.bundleLabels || []}
+          onVerifyDelivery={handleVerifyDelivery}
+          totalAmount={activeTask?.totalAmount || 0}
+          paymentStatus={activeTask?.paymentStatus || undefined}
+          paymentMode={activeTask?.paymentMode || undefined}
+          customerName={activeTask?.customerName || undefined}
+          isSupervisor={activeRole === 'supervisor' || activeRole === 'admin'}
+        />
+      )}
 
       {showPickupScanner && (
         <QRScanner

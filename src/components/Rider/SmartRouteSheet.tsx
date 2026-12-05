@@ -8,9 +8,10 @@ import { FeedOrder, formatDisplayPhone } from '../../utils/orderFeed';
 import { buildDirectionsDestination, SPINZO_STORE_ADDRESS, SPINZO_STORE_LOCATION } from '../../utils/storeGeo';
 
 interface SmartRouteSheetProps {
-  myTasks: OpsTask[];
-  myDeliveries: DeliveryTask[];
+  myTasks?: OpsTask[];
+  myDeliveries?: DeliveryTask[];
   orders?: FeedOrder[];
+  stops?: SmartRouteStop[];
   onSelectTask?: (stop: SmartRouteStop) => void;
 }
 
@@ -29,21 +30,23 @@ const callCustomer = (phone?: string | null) => {
   Linking.openURL(`tel:${clean}`);
 };
 
-export function SmartRouteSheet({
+export const SmartRouteSheet = React.memo(function SmartRouteSheet({
   myTasks,
   myDeliveries,
   orders,
+  stops: precomputedStops,
   onSelectTask,
 }: SmartRouteSheetProps) {
   const [modalVisible, setModalVisible] = useState(false);
 
   const stops = useMemo(() => {
+    if (precomputedStops) return precomputedStops;
     return buildSmartRoute({
-      myTasks,
-      myDeliveries,
+      myTasks: myTasks || [],
+      myDeliveries: myDeliveries || [],
       orders,
     });
-  }, [myTasks, myDeliveries, orders]);
+  }, [precomputedStops, myTasks, myDeliveries, orders]);
 
   if (stops.length === 0) return null;
 
@@ -114,9 +117,10 @@ export function SmartRouteSheet({
         </View>
       </Pressable>
 
-      {/* Full Modal Run Sheet */}
+      {/* Full Modal Run Sheet (mounted only when open) */}
+      {modalVisible && (
       <Modal
-        visible={modalVisible}
+        visible={true}
         transparent
         animationType="slide"
         onRequestClose={() => setModalVisible(false)}
@@ -272,6 +276,7 @@ export function SmartRouteSheet({
           </View>
         </View>
       </Modal>
+      )}
     </>
   );
-}
+});

@@ -1,25 +1,43 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { View, Text, TouchableOpacity, Platform, AppState } from 'react-native';
-import { Layers, AlertTriangle } from 'lucide-react-native';
+import { AlertTriangle } from 'lucide-react-native';
 import { SpinzoOverlay } from 'spinzo-overlay';
 
 export function OverlayPermissionBanner() {
-  const [canDraw, setCanDraw] = useState(() =>
-    Platform.OS === 'android' ? SpinzoOverlay.canDrawOverlays() : true
-  );
+  // Default to true so initial frame never blocks on synchronous Android Settings IPC
+  const [canDraw, setCanDraw] = useState(true);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (Platform.OS !== 'android') return;
 
-    const check = () => setCanDraw(SpinzoOverlay.canDrawOverlays());
-    check();
+    const scheduleCheck = (delayMs: number) => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        try {
+          const allowed = SpinzoOverlay.canDrawOverlays();
+          setCanDraw(prev => (prev === allowed ? prev : allowed));
+        } catch {
+          // non-fatal
+        }
+      }, delayMs);
+    };
+
+    // Defer slightly on mount and debounce resume so unlocking Android never blocks first frame
+    scheduleCheck(150);
 
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
-        check();
+        scheduleCheck(300);
       }
     });
-    return () => sub.remove();
+    return () => {
+      sub.remove();
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
   }, []);
 
   if (Platform.OS !== 'android' || canDraw) return null;

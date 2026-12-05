@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, Modal, TouchableOpacity, ActivityIndicator, Platform, AppState } from 'react-native';
+import { View, Text, Modal, TouchableOpacity, Alert, Platform, AppState } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Clock, Play, CheckCircle, X, ExternalLink } from 'lucide-react-native';
@@ -9,37 +9,46 @@ import { useAuthStore } from '../store/authStore';
 import { useOpsStaffStore } from '../store/opsStaffStore';
 import { useStaffRosterStore } from '../store/staffRosterStore';
 import { getActiveStageNudge, ActiveStageNudge, recordLocalSnooze } from '../utils/stageNudges';
-import { startVoiceAlertLoop, stopAlarm } from '../utils/alerts';
+import { startVoiceAlertLoop, stopAlarm, isAlertActive } from '../utils/alerts';
 import { buildHindiVoicePrompt, extractCleanTokenNumber } from '../utils/voiceScripts';
 import { triggerStageNudgeNotification, clearAssignmentNotifications } from '../utils/systemNotifications';
 import { SpinzoOverlay } from 'spinzo-overlay';
 import type { RootStackParamList } from '../navigation/RootNavigator';
 
-export function StageNudgeModal() {
+interface StageNudgeModalProps {
+  suppressed?: boolean;
+  onActiveChange?: (active: boolean) => void;
+}
+
+export function StageNudgeModal({ suppressed = false, onActiveChange }: StageNudgeModalProps = {}) {
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
-  const user = useAuthStore(s => s.user);
+  const userId = useAuthStore(s => s.user?.id);
   const activeRole = useAuthStore(s => s.activeRole);
-  const staffDoc = useOpsStaffStore(s => s.staffDoc);
+  const onShift = useOpsStaffStore(s => s.staffDoc?.onShift === true);
+  const isOnBreak = useOpsStaffStore(s => Boolean(
+    s.staffDoc?.onBreak ||
+    s.staffDoc?.attendanceStatus === 'lunch' ||
+    s.staffDoc?.attendanceStatus === 'short_break'
+  ));
   const rosterHelpers = useStaffRosterStore(s => s.roster.helpers);
-  const orders = useOrderFeedStore(s => s.orders);
-  const { processes, snoozeNudge, startStep, completeStep } = useOpsProcessStore();
+  const processes = useOpsProcessStore(s => s.processes);
+  const processById = useOpsProcessStore(s => s.processById);
+  const snoozeNudge = useOpsProcessStore(s => s.snoozeNudge);
+  const startStep = useOpsProcessStore(s => s.startStep);
+  const completeStep = useOpsProcessStore(s => s.completeStep);
   const [activeNudge, setActiveNudge] = useState<ActiveStageNudge | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
   const wasAlertingRef = useRef(false);
   const lastAlertedKeyRef = useRef<string>('');
 
-  const isOnShift = staffDoc?.onShift === true;
-  const isOnBreak = Boolean(
-    staffDoc?.onBreak ||
-    staffDoc?.attendanceStatus === 'lunch' ||
-    staffDoc?.attendanceStatus === 'short_break'
+  // Lazy lookup: only subscribes to the single matched order when activeNudge is present (never subscribes to all orders when idle)
+  const matchedOrder = useOrderFeedStore(s =>
+    activeNudge ? (s.orderById?.[activeNudge.orderId] || s.orders.find(o => o.id === activeNudge.orderId)) : undefined
   );
 
-  // Poll for nudges every 10 seconds - Active working Helper and Iron specialist ONLY
+  // Poll for nudges every 5 seconds with equality guard so modal doesn't re-render when nothing changed
   useEffect(() => {
-    if (!user?.id || activeRole === 'supervisor' || activeRole === 'admin' || !isOnShift || isOnBreak) {
-      setActiveNudge(null);
+    if (!userId || activeRole === 'supervisor' || activeRole === 'admin' || !onShift || isOnBreak) {
+      setActiveNudge(prev => (prev === null ? prev : null));
       return;
     }
 
@@ -57,49 +66,77 @@ export function StageNudgeModal() {
           )
           .map(h => h.uid)
       );
-      if (isOnShift && !isOnBreak && user.id) {
-        workingHelperIds.add(user.id);
+      if (onShift && !isOnBreak && userId) {
+        workingHelperIds.add(userId);
       }
 
-      const nudge = getActiveStageNudge(processes, user.id, Date.now(), activeRole || undefined, {
-        onShift: isOnShift,
+      const nudge = getActiveStageNudge(processes, userId, Date.now(), activeRole || undefined, {
+        onShift,
         onBreak: isOnBreak,
         workingHelperIds,
       });
-      setActiveNudge(nudge);
+      setActiveNudge(prev => {
+        if (!prev && !nudge) return prev;
+        if (
+          prev &&
+          nudge &&
+          prev.orderId === nudge.orderId &&
+          prev.processId === nudge.processId &&
+          prev.step === nudge.step &&
+          prev.phase === nudge.phase &&
+          prev.elapsedMinutes === nudge.elapsedMinutes
+        ) {
+          return prev;
+        }
+        return nudge;
+      });
     };
 
     check();
     const interval = setInterval(check, 5000);
     return () => clearInterval(interval);
-  }, [processes, user?.id, activeRole, isOnShift, isOnBreak, rosterHelpers]);
+  }, [processes, userId, activeRole, onShift, isOnBreak, rosterHelpers]);
 
-  const matchedProcess = activeNudge
-    ? (activeNudge.processId ? processes.find(p => p.id === activeNudge.processId) : undefined) ||
-      processes.find(p => p.orderId === activeNudge.orderId)
-    : undefined;
-  const matchedOrder = activeNudge
-    ? orders.find(o => o.id === activeNudge.orderId)
+  const effectiveNudge = suppressed ? null : activeNudge;
+
+  useEffect(() => {
+    onActiveChange?.(Boolean(effectiveNudge));
+  }, [effectiveNudge, onActiveChange]);
+
+  const matchedProcess = effectiveNudge
+    ? (effectiveNudge.processId ? processById?.[effectiveNudge.processId] : undefined) ||
+      processes.find(p => p.orderId === effectiveNudge.orderId)
     : undefined;
   const rawToken = matchedProcess?.tokenNumber || matchedOrder?.tokenNumber;
   const cleanToken = extractCleanTokenNumber(rawToken, (matchedOrder as any)?.tokens);
-  const voiceText = activeNudge
+  const voiceText = effectiveNudge
     ? buildHindiVoicePrompt({
         kind: 'nudge',
-        step: activeNudge.step,
-        phase: activeNudge.phase,
+        step: effectiveNudge.step,
+        phase: effectiveNudge.phase,
         tokenNumber: rawToken,
         tokensMap: (matchedOrder as any)?.tokens,
       })
     : '';
 
-  const activeAlertKey = activeNudge && !busy
-    ? `${activeNudge.processId || activeNudge.orderId}:${activeNudge.step}:${activeNudge.phase}`
+  const activeAlertKey = effectiveNudge
+    ? `${effectiveNudge.processId || effectiveNudge.orderId}:${effectiveNudge.step}:${effectiveNudge.phase}`
     : '';
+
+  const silenceIfActive = () => {
+    if (!isAlertActive() && !wasAlertingRef.current) return;
+    stopAlarm();
+    clearAssignmentNotifications();
+    if (Platform.OS === 'android') {
+      try {
+        SpinzoOverlay.dismissOverlay();
+      } catch { /* non-fatal */ }
+    }
+  };
 
   // Alert triggers: Chime-then-Hindi-voice loop + background-only system notification & Android overlay
   useEffect(() => {
-    if (activeNudge && !busy) {
+    if (effectiveNudge) {
       if (lastAlertedKeyRef.current === activeAlertKey) return;
       lastAlertedKeyRef.current = activeAlertKey;
       wasAlertingRef.current = true;
@@ -108,40 +145,44 @@ export function StageNudgeModal() {
       const isBackgrounded = AppState.currentState !== 'active';
       if (isBackgrounded) {
         triggerStageNudgeNotification({
-          orderId: activeNudge.orderId,
-          orderShortId: activeNudge.orderId.slice(-6).toUpperCase(),
-          title: activeNudge.title,
-          message: activeNudge.message,
-          step: activeNudge.step,
-          phase: activeNudge.phase,
+          orderId: effectiveNudge.orderId,
+          orderShortId: effectiveNudge.orderId.slice(-6).toUpperCase(),
+          title: effectiveNudge.title,
+          message: effectiveNudge.message,
+          step: effectiveNudge.step,
+          phase: effectiveNudge.phase,
         });
       }
 
       if (Platform.OS === 'android' && isBackgrounded) {
         SpinzoOverlay.showOverlay({
-          orderId: activeNudge.orderId,
+          orderId: effectiveNudge.orderId,
           taskType: 'stage_nudge',
-          customerName: activeNudge.title,
-          address: activeNudge.message,
-          step: activeNudge.step,
-          phase: activeNudge.phase,
-          stepName: activeNudge.actionLabel,
+          customerName: effectiveNudge.title,
+          address: effectiveNudge.message,
+          step: effectiveNudge.step,
+          phase: effectiveNudge.phase,
+          stepName: effectiveNudge.actionLabel,
           tokenNumber: cleanToken,
           voiceText,
         } as any);
       }
-    } else if (!activeNudge) {
+    } else {
       lastAlertedKeyRef.current = '';
       if (wasAlertingRef.current) {
         wasAlertingRef.current = false;
-        stopAlarm();
-        clearAssignmentNotifications();
-        if (Platform.OS === 'android') {
-          SpinzoOverlay.dismissOverlay();
+        if (!suppressed) {
+          stopAlarm();
+          clearAssignmentNotifications();
+          if (Platform.OS === 'android') {
+            try {
+              SpinzoOverlay.dismissOverlay();
+            } catch { /* non-fatal */ }
+          }
         }
       }
     }
-  }, [activeAlertKey]);
+  }, [activeAlertKey, suppressed]);
 
   useEffect(() => {
     return () => {
@@ -150,71 +191,59 @@ export function StageNudgeModal() {
         lastAlertedKeyRef.current = '';
         stopAlarm();
         if (Platform.OS === 'android') {
-          SpinzoOverlay.dismissOverlay();
+          try {
+            SpinzoOverlay.dismissOverlay();
+          } catch { /* non-fatal */ }
         }
       }
     };
   }, []);
 
-  if (!activeNudge) return null;
+  if (!effectiveNudge) return null;
 
   const handleDismiss = () => {
+    silenceIfActive();
     wasAlertingRef.current = false;
     lastAlertedKeyRef.current = '';
-    stopAlarm();
-    clearAssignmentNotifications();
-    if (Platform.OS === 'android') {
-      SpinzoOverlay.dismissOverlay();
-    }
-    const current = activeNudge;
+    const current = effectiveNudge;
     // Snooze BOTH locally AND on backend so the 1-min FCM cron doesn't immediately re-push!
     recordLocalSnooze(`${current.processId || current.orderId}_${current.step}_${current.phase}`);
     setActiveNudge(null);
     snoozeNudge(current.orderId, current.step as any, current.phase as any, current.processId).catch(() => {});
   };
 
-  const handleSnooze = async () => {
+  const handleSnooze = () => {
+    silenceIfActive();
     wasAlertingRef.current = false;
     lastAlertedKeyRef.current = '';
-    stopAlarm();
-    clearAssignmentNotifications();
-    if (Platform.OS === 'android') {
-      SpinzoOverlay.dismissOverlay();
-    }
-    const current = activeNudge;
+    const current = effectiveNudge;
     // Instantly record local snooze and dismiss the dialog so operations are 100% smooth
     recordLocalSnooze(`${current.processId || current.orderId}_${current.step}_${current.phase}`);
     setActiveNudge(null);
 
-    try {
-      await snoozeNudge(
-        current.orderId,
-        current.step as any,
-        current.phase as any,
-        current.processId
-      );
-    } catch (e: any) {
+    snoozeNudge(
+      current.orderId,
+      current.step as any,
+      current.phase as any,
+      current.processId
+    ).catch((e: any) => {
       console.warn('Background snooze failed:', e);
-    }
+    });
   };
 
-  const isHandsOn = activeNudge.phase === 'hands_on' || activeNudge.step === 'tagging' || activeNudge.step === 'packaging';
+  const isHandsOn = effectiveNudge.phase === 'hands_on' || effectiveNudge.step === 'tagging' || effectiveNudge.step === 'packaging';
 
-  const handleAction = async () => {
-    const current = activeNudge;
+  const handleAction = () => {
+    const current = effectiveNudge;
+    silenceIfActive();
     wasAlertingRef.current = false;
-    stopAlarm();
-    clearAssignmentNotifications();
-    if (Platform.OS === 'android') {
-      SpinzoOverlay.dismissOverlay();
-    }
-    setActionError(null);
+    lastAlertedKeyRef.current = '';
+
+    // Dismiss immediately (0ms!) and record local snooze so 5s poller doesn't re-pop before snapshot
+    recordLocalSnooze(`${current.processId || current.orderId}_${current.step}_${current.phase}`);
+    setActiveNudge(null);
 
     if (isHandsOn) {
-      // Snooze BOTH locally AND on backend when opening the order so FCM doesn't interrupt while working!
-      lastAlertedKeyRef.current = '';
-      recordLocalSnooze(`${current.processId || current.orderId}_${current.step}_${current.phase}`);
-      setActiveNudge(null);
       snoozeNudge(current.orderId, current.step as any, current.phase as any, current.processId).catch(() => {});
       navigation.navigate('OrderDetail', {
         orderId: current.orderId,
@@ -223,44 +252,32 @@ export function StageNudgeModal() {
       return;
     }
 
-    setBusy(true);
-    try {
-      let res;
-      if (current.phase === 'accepted') {
-        res = await startStep(current.orderId, current.processId);
-      } else {
-        res = await completeStep(current.orderId, current.processId);
-      }
+    const actionPromise =
+      current.phase === 'accepted'
+        ? startStep(current.orderId, current.processId)
+        : completeStep(current.orderId, current.processId);
 
-      const alreadyDoneErrors = ['already_started', 'already_completed', 'already_progressed', 'invalid_state'];
-      if (res?.ok || (res?.error && alreadyDoneErrors.includes(res.error))) {
-        // Successfully transitioned or already transitioned by another action — locally snooze so 5s poller doesn't re-open before snapshot
-        recordLocalSnooze(`${current.processId || current.orderId}_${current.step}_${current.phase}`);
-        lastAlertedKeyRef.current = '';
-        setActiveNudge(null);
-        clearAssignmentNotifications();
-        if (Platform.OS === 'android') {
-          SpinzoOverlay.dismissOverlay();
+    actionPromise
+      .then((res) => {
+        const alreadyDoneErrors = ['already_started', 'already_completed', 'already_progressed', 'invalid_state'];
+        if (!res?.ok && res?.error && !alreadyDoneErrors.includes(res.error)) {
+          const errorMap: Record<string, string> = {
+            machine_capacity_reached: 'All machines are currently running. Please wait for an active cycle to finish.',
+            unauthorized: 'You are not assigned to this step.',
+            not_found: 'Process record not found. Please refresh.',
+            server_error: 'Server is synchronizing. Please tap again to retry.',
+            internal: 'Connection glitch. Please tap again to retry.',
+            invalid_input: 'Action could not be verified. Please tap again.',
+          };
+          Alert.alert('Action Failed', errorMap[res.error] || res.error || 'Action failed. Please try again.');
         }
-      } else {
-        const errorMap: Record<string, string> = {
-          machine_capacity_reached: 'All machines are currently running. Please wait for an active cycle to finish.',
-          unauthorized: 'You are not assigned to this step.',
-          not_found: 'Process record not found. Please refresh.',
-          server_error: 'Server is synchronizing. Please tap again to retry.',
-          internal: 'Connection glitch. Please tap again to retry.',
-          invalid_input: 'Action could not be verified. Please tap again.',
-        };
-        setActionError(errorMap[res?.error] || res?.error || 'Action failed. Please try again.');
-      }
-    } catch (e: any) {
-      setActionError('Connection error. Please check internet and tap again.');
-    } finally {
-      setBusy(false);
-    }
+      })
+      .catch(() => {
+        Alert.alert('Connection Error', 'Could not sync action. Please check internet and try again.');
+      });
   };
 
-  const isComplete = activeNudge.phase === 'started';
+  const isComplete = effectiveNudge.phase === 'started';
 
   return (
     <Modal visible={true} transparent={true} animationType="fade">
@@ -276,9 +293,9 @@ export function StageNudgeModal() {
               )}
             </View>
             <View className="flex-1">
-              <Text className="text-textPrimary font-bold text-lg">{activeNudge.title}</Text>
+              <Text className="text-textPrimary font-bold text-lg">{effectiveNudge.title}</Text>
               <Text className="text-textMuted text-xs font-semibold">
-                {cleanToken ? `Token #${cleanToken} • ` : ''}Order #{activeNudge.orderId.includes('__') ? activeNudge.orderId.split('__')[0].slice(-6).toUpperCase() : activeNudge.orderId.slice(-6).toUpperCase()} • {activeNudge.elapsedMinutes}m elapsed
+                {cleanToken ? `Token #${cleanToken} • ` : ''}Order #{effectiveNudge.orderId.includes('__') ? effectiveNudge.orderId.split('__')[0].slice(-6).toUpperCase() : effectiveNudge.orderId.slice(-6).toUpperCase()} • {effectiveNudge.elapsedMinutes}m elapsed
               </Text>
             </View>
             <TouchableOpacity
@@ -293,46 +310,32 @@ export function StageNudgeModal() {
           {/* Message */}
           <View className="bg-bgDark p-3.5 rounded-xl border border-bgSurfaceLight/60 mb-4">
             <Text className="text-textSecondary text-sm leading-relaxed">
-              {activeNudge.message}
+              {effectiveNudge.message}
             </Text>
           </View>
-
-          {actionError ? (
-            <View className="bg-danger/20 border border-danger/40 p-2.5 rounded-lg mb-3">
-              <Text className="text-danger text-xs font-semibold">{actionError}</Text>
-            </View>
-          ) : null}
 
           {/* Action Buttons */}
           <View className="gap-2.5">
             <TouchableOpacity
               onPress={handleAction}
-              disabled={busy}
               className={`h-12 rounded-xl flex-row items-center justify-center ${isComplete ? 'bg-success' : 'bg-primary'}`}
             >
-              {busy ? (
-                <ActivityIndicator color="#fff" />
+              {isComplete ? (
+                <CheckCircle size={18} color="#fff" className="mr-2" />
+              ) : isHandsOn ? (
+                <ExternalLink size={18} color="#fff" className="mr-2" />
               ) : (
-                <>
-                  {isComplete ? (
-                    <CheckCircle size={18} color="#fff" className="mr-2" />
-                  ) : isHandsOn ? (
-                    <ExternalLink size={18} color="#fff" className="mr-2" />
-                  ) : (
-                    <Play size={18} color="#fff" className="mr-2" />
-                  )}
-                  <Text className="text-white font-bold text-base">{activeNudge.actionLabel}</Text>
-                </>
+                <Play size={18} color="#fff" className="mr-2" />
               )}
+              <Text className="text-white font-bold text-base">{effectiveNudge.actionLabel}</Text>
             </TouchableOpacity>
 
             <TouchableOpacity
               onPress={handleSnooze}
-              disabled={busy}
               className="h-11 rounded-xl bg-bgDark border border-bgSurfaceLight items-center justify-center"
             >
               <Text className="text-textSecondary font-semibold text-sm">
-                {activeNudge.snoozeLabel}
+                {effectiveNudge.snoozeLabel}
               </Text>
             </TouchableOpacity>
           </View>

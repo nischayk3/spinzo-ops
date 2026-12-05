@@ -1,6 +1,9 @@
 import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
-import { 
+import {
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentSingleTabManager,
   Firestore,
   collection,
   collectionGroup,
@@ -46,9 +49,22 @@ export const firebaseConfig = {
 
 // Ensure Firebase is only initialized once
 const app: FirebaseApp = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
-const db: Firestore = getFirestore(app);
+
+// Enable Web IndexedDB persistence with single-tab manager (avoids firebase-js-sdk#10410
+// multi-tab lease-rotation re-reads) and fall back safely on HMR/private mode/Node.
+let db: Firestore;
+try {
+  db = initializeFirestore(app, {
+    localCache: persistentLocalCache({
+      tabManager: persistentSingleTabManager({ forceOwnership: true }),
+    }),
+  });
+} catch {
+  db = getFirestore(app);
+}
+
 const auth: Auth = getAuth(app);
-const functions: Functions = getFunctions(app, 'us-central1');
+const functions: Functions = getFunctions(app, 'asia-south1');
 const storage: FirebaseStorage = getStorage(app);
 
 export { 

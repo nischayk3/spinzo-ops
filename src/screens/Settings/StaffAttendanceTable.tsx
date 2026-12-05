@@ -208,45 +208,67 @@ export function StaffAttendanceTable() {
     return () => unsubStaff?.();
   }, []);
 
+  // Stable primitive key of matched target->uids so shift listeners only re-subscribe
+  // when the matched UID set actually changes (not on every ops_staff heartbeat/fcmToken write).
+  const uidListKey = useMemo(() => {
+    const entries: string[] = [];
+    for (const target of TARGET_STAFF) {
+      const matchingDocs = staffDocs.filter(d => target.match(d));
+      const rosterMatches = [
+        ...roster.helpers.filter(h => target.match(h)),
+        ...roster.riders.filter(r => target.match(r)),
+      ];
+      const allUids = Array.from(
+        new Set([...matchingDocs.map(d => d.uid), ...rosterMatches.map(r => r.uid)])
+      ).sort();
+      if (allUids.length > 0) {
+        entries.push(`${target.key}:${allUids.join('|')}`);
+      }
+    }
+    return entries.join(',');
+  }, [staffDocs, roster]);
+
   // 2. Fetch/Listen to shift documents for the configured target staff on the selectedDate
   useEffect(() => {
     let active = true;
     const shiftUnsubs: Record<string, Unsubscribe> = {};
+
+    const targetUidPairs = uidListKey
+      ? uidListKey.split(',').map((entry) => {
+          const [targetKey, uidStr] = entry.split(':');
+          return {
+            targetKey,
+            uids: uidStr ? uidStr.split('|').filter(Boolean) : [],
+          };
+        })
+      : [];
 
     const loadShiftsForDate = async () => {
       // Reset previous date's shift map when switching back to live Today listeners
       if (isTodaySelected) {
         setShiftsMap({});
       }
-      // Find all matching UIDs across Firestore for each target staff member
-      const newShifts: Record<string, ShiftDoc> = {};
 
-      for (const target of TARGET_STAFF) {
-        // Collect all doc UIDs matching this target staff member
-        const matchingDocs = staffDocs.filter(d => target.match(d));
-        // Also check active roster
-        const rosterMatches = [
-          ...roster.helpers.filter(h => target.match(h)),
-          ...roster.riders.filter(r => target.match(r)),
-        ];
-        const allUids = Array.from(new Set([...matchingDocs.map(d => d.uid), ...rosterMatches.map(r => r.uid)]));
+      if (targetUidPairs.length === 0) {
+        if (!isTodaySelected && active) setShiftsMap({});
+        return;
+      }
 
-        if (allUids.length === 0) continue;
-
-        if (isTodaySelected) {
-          // Real-time listener for today
-          allUids.forEach((uid) => {
+      if (isTodaySelected) {
+        // Real-time listener for today
+        for (const { targetKey, uids } of targetUidPairs) {
+          uids.forEach((uid) => {
             const shiftRef = doc(db, `ops_attendance/${uid}/shifts`, selectedDate);
-            shiftUnsubs[uid] = onSnapshot(
+            shiftUnsubs[`${targetKey}:${uid}`] = onSnapshot(
               shiftRef,
               (sSnap) => {
                 if (sSnap.exists() && active) {
                   const sData = sSnap.data() as ShiftDoc;
                   // If this shift doc has loginAt or status !== 'off', prioritize it
                   setShiftsMap(prev => {
-                    const existing = prev[target.key];
+                    const existing = prev[targetKey];
                     if (!existing || sData.loginAt || sData.status === 'working') {
-                      return { ...prev, [target.key]: sData };
+                      return { ...prev, [targetKey]: sData };
                     }
                     return prev;
                   });
@@ -255,27 +277,31 @@ export function StaffAttendanceTable() {
               () => {}
             );
           });
-        } else {
-          // One-shot fetch for past date records
-          for (const uid of allUids) {
-            try {
-              const shiftRef = doc(db, `ops_attendance/${uid}/shifts`, selectedDate);
-              const sSnap = await getDoc(shiftRef);
-              if (sSnap.exists()) {
-                const sData = sSnap.data() as ShiftDoc;
-                if (!newShifts[target.key] || sData.loginAt) {
-                  newShifts[target.key] = sData;
-                }
-              }
-            } catch (err) {
-              // ignore
-            }
+        }
+      } else {
+        // Parallel one-shot fetch for past date records
+        const newShifts: Record<string, ShiftDoc> = {};
+        const fetches: Promise<void>[] = [];
+        for (const { targetKey, uids } of targetUidPairs) {
+          for (const uid of uids) {
+            fetches.push(
+              getDoc(doc(db, `ops_attendance/${uid}/shifts`, selectedDate))
+                .then((sSnap) => {
+                  if (sSnap.exists()) {
+                    const sData = sSnap.data() as ShiftDoc;
+                    if (!newShifts[targetKey] || sData.loginAt) {
+                      newShifts[targetKey] = sData;
+                    }
+                  }
+                })
+                .catch(() => {})
+            );
           }
         }
-      }
-
-      if (!isTodaySelected && active) {
-        setShiftsMap(newShifts);
+        await Promise.all(fetches);
+        if (active) {
+          setShiftsMap(newShifts);
+        }
       }
     };
 
@@ -285,7 +311,7 @@ export function StaffAttendanceTable() {
       active = false;
       Object.values(shiftUnsubs).forEach(u => u());
     };
-  }, [staffDocs, roster, selectedDate, isTodaySelected]);
+  }, [uidListKey, selectedDate, isTodaySelected]);
 
   // Handle day step navigation
   const handleStepDay = (step: -1 | 1) => {

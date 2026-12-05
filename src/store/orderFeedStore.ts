@@ -1,17 +1,41 @@
 import { create } from 'zustand';
 import {
   collectionGroup,
+  db,
+  getDocs,
+  limit,
   onSnapshot,
+  orderBy,
   query,
+  Timestamp,
+  where,
 } from '../config/firebase';
-import { db } from '../config/firebase';
 import { FeedOrder, sortNewestFirst } from '../utils/orderFeed';
+
+const HELPER_ACTIVE_STATUSES = ['pickup_completed', 'processing', 'ready'];
+const SUPERVISOR_ACTIVE_STATUSES = [
+  'placed',
+  'confirmed',
+  'in_transit_to_store',
+  'pickup_completed',
+  'processing',
+  'ready',
+  'out_for_delivery',
+];
+const COMPLETED_STATUSES = ['delivered', 'cancelled'];
+
+type FeedScope = 'floor' | 'supervisor';
 
 interface OrderFeedState {
   orders: FeedOrder[];
+  orderById: Record<string, FeedOrder>;
+  historicalOrders: FeedOrder[];
+  historicalLoading: boolean;
   isLoading: boolean;
   error: string | null;
-  initialize: (force?: boolean) => void;
+  initialize: (roleOrForce?: string | boolean, force?: boolean) => void;
+  fetchRecentCompletedOrders: (limitCount?: number) => Promise<FeedOrder[]>;
+  fetchHistoricalOrdersByDateRange: (startMs: number, endMs: number) => Promise<FeedOrder[]>;
   reset: () => void;
 }
 
@@ -95,35 +119,110 @@ const orderFromDoc = (d: any): FeedOrder => {
 };
 
 let unsubscribe: (() => void) | null = null;
+let activeScope: FeedScope | null = null;
+const activeOrderMap = new Map<string, FeedOrder>();
+const historicalOrderMap = new Map<string, FeedOrder>();
+let recentCompletedFetchedLimit = 0;
+const rangeFetchCache = new Map<string, { fetchedAt: number; orders: FeedOrder[] }>();
+const RANGE_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes session cache per range key
+
+function resolveScope(role?: string): FeedScope {
+  return role === 'helper' || role === 'iron' ? 'floor' : 'supervisor';
+}
+
+function buildOrderById(): Record<string, FeedOrder> {
+  const map: Record<string, FeedOrder> = {};
+  for (const [id, ord] of historicalOrderMap.entries()) {
+    map[id] = ord;
+  }
+  // Active snapshot always takes precedence over cached historical entries
+  for (const [id, ord] of activeOrderMap.entries()) {
+    map[id] = ord;
+  }
+  return map;
+}
+
+function getSortedHistoricalOrders(): FeedOrder[] {
+  return sortNewestFirst(Array.from(historicalOrderMap.values()));
+}
 
 export const useOrderFeedStore = create<OrderFeedState>((set) => ({
   orders: [],
+  orderById: {},
+  historicalOrders: [],
+  historicalLoading: false,
   // Start as loading so consumers that key logic off the first snapshot (e.g. the
   // Intake "new order" announce baseline) don't see an empty-but-idle state first.
   isLoading: true,
   error: null,
 
-  initialize: (force?: boolean) => {
-    if (unsubscribe && !force) return;
-    if (unsubscribe) unsubscribe();
+  initialize: (roleOrForce?: string | boolean, forceArg?: boolean) => {
+    const role = typeof roleOrForce === 'string' ? roleOrForce : 'supervisor';
+    const force = typeof roleOrForce === 'boolean' ? roleOrForce : Boolean(forceArg);
+    const nextScope = resolveScope(role);
 
+    if (unsubscribe && activeScope === nextScope && !force) return;
+    if (unsubscribe) {
+      unsubscribe();
+      unsubscribe = null;
+    }
+
+    activeScope = nextScope;
+    activeOrderMap.clear();
     set({ isLoading: true, error: null });
-    const q = query(collectionGroup(db, 'orders'));
 
+    const statuses = nextScope === 'floor' ? HELPER_ACTIVE_STATUSES : SUPERVISOR_ACTIVE_STATUSES;
+    // Include orderBy('createdAt', 'desc') so this collectionGroup query always hits the
+    // live READY composite index (status ASC, createdAt DESC) with zero missing-index risk.
+    const q = query(
+      collectionGroup(db, 'orders'),
+      where('status', 'in', statuses),
+      orderBy('createdAt', 'desc')
+    );
+
+    let isFirstSnapshot = true;
     const unsub = onSnapshot(
       q,
       (snapshot) => {
         if (unsubscribe !== unsub) return;
-        const map = new Map<string, FeedOrder>();
-        
-        snapshot.forEach((d) => {
-          // Only process documents from the users collection tree to prevent
-          // ghost orders or vendor mirror documents from overwriting the feed.
-          if (!d.ref.path.startsWith('users/')) return;
-          map.set(d.id, orderFromDoc(d));
+        let changed = false;
+
+        if (typeof snapshot.docChanges === 'function') {
+          const changes = snapshot.docChanges();
+          for (const change of changes) {
+            const d = change.doc;
+            // Only process documents from the users collection tree to prevent
+            // ghost orders or vendor mirror documents from overwriting the feed.
+            if (!d.ref.path.startsWith('users/')) continue;
+
+            if (change.type === 'removed') {
+              if (activeOrderMap.delete(d.id)) {
+                changed = true;
+              }
+            } else {
+              activeOrderMap.set(d.id, orderFromDoc(d));
+              changed = true;
+            }
+          }
+        } else {
+          // Safe fallback if a test mock omits docChanges()
+          activeOrderMap.clear();
+          snapshot.forEach((d) => {
+            if (!d.ref.path.startsWith('users/')) return;
+            activeOrderMap.set(d.id, orderFromDoc(d));
+          });
+          changed = true;
+        }
+
+        if (!changed && !isFirstSnapshot) return;
+        isFirstSnapshot = false;
+
+        const sortedActive = sortNewestFirst(Array.from(activeOrderMap.values()));
+        set({
+          orders: sortedActive,
+          orderById: buildOrderById(),
+          isLoading: false,
         });
-        
-        set({ orders: sortNewestFirst(Array.from(map.values())), isLoading: false });
       },
       (err) => {
         if (unsubscribe !== unsub) return;
@@ -134,11 +233,131 @@ export const useOrderFeedStore = create<OrderFeedState>((set) => ({
     unsubscribe = unsub;
   },
 
+  fetchRecentCompletedOrders: async (limitCount?: number) => {
+    const targetLimit = Math.max(1, limitCount ?? 50);
+    if (recentCompletedFetchedLimit >= targetLimit && historicalOrderMap.size > 0) {
+      return getSortedHistoricalOrders();
+    }
+
+    set({ historicalLoading: true });
+    // Fetch 2x because collectionGroup('orders') can include vendors/*/orders mirrors
+    // before client-side users/ path filtering.
+    const queryLimit = Math.min(800, targetLimit * 2);
+
+    try {
+      let snap;
+      try {
+        const indexedQuery = query(
+          collectionGroup(db, 'orders'),
+          where('status', 'in', COMPLETED_STATUSES),
+          orderBy('updatedAt', 'desc'),
+          limit(queryLimit)
+        );
+        snap = await getDocs(indexedQuery);
+      } catch (indexErr: any) {
+        console.warn('[orderFeed] fetchRecentCompletedOrders index fallback:', indexErr?.message || indexErr);
+        const fallbackQuery = query(
+          collectionGroup(db, 'orders'),
+          where('status', 'in', COMPLETED_STATUSES),
+          limit(queryLimit)
+        );
+        snap = await getDocs(fallbackQuery);
+      }
+
+      snap.forEach((d) => {
+        if (!d.ref.path.startsWith('users/')) return;
+        historicalOrderMap.set(d.id, orderFromDoc(d));
+      });
+
+      recentCompletedFetchedLimit = Math.max(recentCompletedFetchedLimit, targetLimit);
+      const merged = getSortedHistoricalOrders();
+      set({
+        historicalOrders: merged,
+        orderById: buildOrderById(),
+        historicalLoading: false,
+      });
+      return merged;
+    } catch (err) {
+      console.warn('[orderFeed] fetchRecentCompletedOrders failed:', err);
+      set({ historicalLoading: false });
+      return getSortedHistoricalOrders();
+    }
+  },
+
+  fetchHistoricalOrdersByDateRange: async (startMs: number, endMs: number) => {
+    const safeStart = Math.max(0, Math.floor(startMs));
+    const safeEnd = Math.max(safeStart, Math.floor(endMs));
+    const rangeKey = `${Math.floor(safeStart / 60000)}_${Math.floor(safeEnd / 60000)}`;
+    const now = Date.now();
+    const cached = rangeFetchCache.get(rangeKey);
+    if (cached && now - cached.fetchedAt < RANGE_CACHE_TTL_MS) {
+      return getSortedHistoricalOrders();
+    }
+
+    set({ historicalLoading: true });
+    // Bound upper `updatedAt` with a +7d delivery turnaround buffer (capped at now + 60s skew)
+    // so historical ranges (e.g. 2–4 weeks ago) aren't truncated by newest orders under limit(400),
+    // while orders picked up near `safeEnd` and delivered a few days later are still captured.
+    const upperBoundMs = Math.min(Date.now() + 60_000, safeEnd + 7 * 24 * 60 * 60 * 1000);
+    try {
+      let snap;
+      try {
+        const indexedQuery = query(
+          collectionGroup(db, 'orders'),
+          where('status', 'in', COMPLETED_STATUSES),
+          where('updatedAt', '>=', Timestamp.fromMillis(safeStart)),
+          where('updatedAt', '<=', Timestamp.fromMillis(upperBoundMs)),
+          orderBy('updatedAt', 'desc'),
+          limit(400)
+        );
+        snap = await getDocs(indexedQuery);
+      } catch (indexErr: any) {
+        console.warn('[orderFeed] fetchHistoricalOrdersByDateRange index fallback:', indexErr?.message || indexErr);
+        const fallbackQuery = query(
+          collectionGroup(db, 'orders'),
+          where('status', 'in', COMPLETED_STATUSES),
+          limit(400)
+        );
+        snap = await getDocs(fallbackQuery);
+      }
+
+      snap.forEach((d) => {
+        if (!d.ref.path.startsWith('users/')) return;
+        historicalOrderMap.set(d.id, orderFromDoc(d));
+      });
+
+      const merged = getSortedHistoricalOrders();
+      rangeFetchCache.set(rangeKey, { fetchedAt: Date.now(), orders: merged });
+      set({
+        historicalOrders: merged,
+        orderById: buildOrderById(),
+        historicalLoading: false,
+      });
+      return merged;
+    } catch (err) {
+      console.warn('[orderFeed] fetchHistoricalOrdersByDateRange failed:', err);
+      set({ historicalLoading: false });
+      return getSortedHistoricalOrders();
+    }
+  },
+
   reset: () => {
     if (unsubscribe) {
       unsubscribe();
       unsubscribe = null;
     }
-    set({ orders: [], isLoading: false, error: null });
+    activeScope = null;
+    activeOrderMap.clear();
+    historicalOrderMap.clear();
+    rangeFetchCache.clear();
+    recentCompletedFetchedLimit = 0;
+    set({
+      orders: [],
+      orderById: {},
+      historicalOrders: [],
+      historicalLoading: false,
+      isLoading: false,
+      error: null,
+    });
   },
 }));

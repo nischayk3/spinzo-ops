@@ -5,7 +5,7 @@ import { useOpsStaffStore } from '../store/opsStaffStore';
 import { acceptTask } from '../utils/opsPickup';
 import { isPending, pickupLabel, formatRiderDateLabel, taskAlertKey } from '../utils/opsTasks';
 import { formatDisplayPhone } from '../utils/orderFeed';
-import { stopAlarm, startVoiceAlertLoop } from '../utils/alerts';
+import { stopAlarm, startVoiceAlertLoop, isAlertActive } from '../utils/alerts';
 import { buildHindiVoicePrompt, extractCleanTokenNumber } from '../utils/voiceScripts';
 import { triggerAssignmentNotification, clearAssignmentNotifications } from '../utils/systemNotifications';
 import { SpinzoOverlay } from 'spinzo-overlay';
@@ -22,12 +22,27 @@ const safeAddress = (addr: any): string => {
 };
 
 export function GlobalAssignmentModal() {
-  const { staffDoc, myTasks, myDeliveries } = useOpsStaffStore();
+  const staffDoc = useOpsStaffStore(s => s.staffDoc);
+  const myTasks = useOpsStaffStore(s => s.myTasks);
+  const myDeliveries = useOpsStaffStore(s => s.myDeliveries);
+  const applyOptimisticTaskPatch = useOpsStaffStore(s => s.applyOptimisticTaskPatch);
+  const applyOptimisticDeliveryPatch = useOpsStaffStore(s => s.applyOptimisticDeliveryPatch);
   const [acceptingId, setAcceptingId] = useState<string | null>(null);
   const [locallyAcceptedIds, setLocallyAcceptedIds] = useState<Set<string>>(new Set());
   const wasAlertingRef = useRef(false);
   const lastAlertedKeyRef = useRef<string>('');
   const lastAlertedTokenRef = useRef<string>('');
+
+  const silenceIfActive = () => {
+    if (!isAlertActive() && !wasAlertingRef.current) return;
+    stopAlarm();
+    clearAssignmentNotifications();
+    if (Platform.OS === 'android') {
+      try {
+        SpinzoOverlay.dismissOverlay();
+      } catch {}
+    }
+  };
 
   const isOffShift = !staffDoc || staffDoc.onShift !== true;
   const isOnBreak = Boolean(
@@ -185,28 +200,30 @@ export function GlobalAssignmentModal() {
     if (!activeTask || !activeTaskKey) return;
     const taskId = activeTask.id;
     const targetOrderId = activeTask.orderId || taskId;
+    const taskIsDelivery = isDelivery;
+    const taskKey = activeTaskKey;
 
     // 1. Immediately silence alerts and native overlay
+    silenceIfActive();
     wasAlertingRef.current = false;
     lastAlertedKeyRef.current = '';
     lastAlertedTokenRef.current = '';
-    stopAlarm();
-    clearAssignmentNotifications();
-    if (Platform.OS === 'android') {
-      try {
-        SpinzoOverlay.dismissOverlay();
-      } catch {}
-    }
 
-    // 2. Optimistically dismiss modal immediately so rider is never trapped
-    setLocallyAcceptedIds(prev => new Set([...prev, activeTaskKey]));
-    setAcceptingId(activeTaskKey);
+    // 2. Optimistically patch opsStaffStore + dismiss modal immediately (0ms!) so rider is never trapped
+    const rollback = taskIsDelivery
+      ? applyOptimisticDeliveryPatch(targetOrderId, { acceptedAt: Date.now() })
+      : applyOptimisticTaskPatch(targetOrderId, { acceptedAt: Date.now() });
+    setLocallyAcceptedIds(prev => new Set([...prev, taskKey]));
+    setAcceptingId(taskKey);
 
     // 3. Dispatch backend call with both targetOrderId and taskId
     try {
-      const res = await acceptTask(targetOrderId, isDelivery, taskId);
+      const res = await acceptTask(targetOrderId, taskIsDelivery, taskId);
       if (!res.ok && res.error !== 'alreadyDone') {
         console.warn('[GlobalAssignmentModal] acceptTask warning:', res.error);
+        if (res.error && !String(res.error).toLowerCase().includes('already')) {
+          rollback();
+        }
       }
     } catch (err: any) {
       console.warn('[GlobalAssignmentModal] acceptTask network error:', err);
@@ -216,16 +233,10 @@ export function GlobalAssignmentModal() {
   };
 
   const handleDismiss = () => {
+    silenceIfActive();
     wasAlertingRef.current = false;
     lastAlertedKeyRef.current = '';
     lastAlertedTokenRef.current = '';
-    stopAlarm();
-    clearAssignmentNotifications();
-    if (Platform.OS === 'android') {
-      try {
-        SpinzoOverlay.dismissOverlay();
-      } catch {}
-    }
     if (activeTaskKey) {
       setLocallyAcceptedIds(prev => new Set([...prev, activeTaskKey]));
     }

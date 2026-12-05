@@ -8,18 +8,21 @@ import { uploadMediaToStorage } from '../utils/firebaseUpload';
 interface PackagingVerificationProps {
   orderId: string;
   totalGarments: number;
-  onPrint: (bundles: number) => Promise<boolean>;
-  onComplete: (payload: any) => void;
+  onPrint?: (bundles: number) => Promise<boolean>;
+  onComplete: (payload: { photos: string[]; videoUrl: string | null; bundles: number }) => void;
 }
 
 type WizardStep = 'evidence' | 'scan' | 'finalize' | 'print';
 
-export const PackagingVerification = ({ orderId, totalGarments, onPrint, onComplete }: PackagingVerificationProps) => {
+export const PackagingVerification = ({ orderId, totalGarments, onComplete }: PackagingVerificationProps) => {
   const [step, setStep] = useState<WizardStep>('scan');
-  const [uploading, setUploading] = useState(false);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const uploading = uploadingCount > 0;
   
-  // Evidence state
+  // Evidence state: separate local file:// previews (instant 0ms thumbnail) from uploaded remote URLs
+  const [photoPreviews, setPhotoPreviews] = useState<string[]>([]);
   const [photos, setPhotos] = useState<string[]>([]);
+  const [videoPreviewUri, setVideoPreviewUri] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
 
   // Scan state
@@ -38,20 +41,41 @@ export const PackagingVerification = ({ orderId, totalGarments, onPrint, onCompl
 
     const result = await ImagePicker.launchCameraAsync({
       mediaTypes: isVideo ? ['videos'] : ['images'],
-      quality: 0.5,
+      quality: 0.45,
+      ...(isVideo
+        ? {
+            videoMaxDuration: 15,
+            videoQuality: ImagePicker.UIImagePickerControllerQualityType?.Medium,
+          }
+        : {}),
     });
 
     if (!result.canceled && result.assets && result.assets.length > 0) {
-      setUploading(true);
+      const uri = result.assets[0].uri;
+      // Preview local file:// URI immediately without waiting for network upload
+      if (isVideo) {
+        setVideoPreviewUri(uri);
+      } else {
+        setPhotoPreviews(prev => [...prev, uri]);
+      }
+
+      setUploadingCount(c => c + 1);
       try {
-        const uri = result.assets[0].uri;
         const downloadUrl = await uploadMediaToStorage(uri, `packaging_proofs/${orderId}`, isVideo);
-        if (isVideo) setVideoUrl(downloadUrl);
-        else setPhotos(prev => [...prev, downloadUrl]);
-      } catch (err) {
+        if (isVideo) {
+          setVideoUrl(downloadUrl);
+        } else {
+          setPhotos(prev => [...prev, downloadUrl]);
+        }
+      } catch {
+        if (isVideo) {
+          setVideoPreviewUri(null);
+        } else {
+          setPhotoPreviews(prev => prev.filter(p => p !== uri));
+        }
         Alert.alert('Upload Failed', 'Failed to upload media to server.');
       } finally {
-        setUploading(false);
+        setUploadingCount(c => Math.max(0, c - 1));
       }
     }
   };
@@ -99,40 +123,43 @@ export const PackagingVerification = ({ orderId, totalGarments, onPrint, onCompl
   };
 
   const renderEvidenceStep = () => {
-    const canProceed = photos.length > 0 && videoUrl;
+    const canProceed = photos.length > 0 && Boolean(videoUrl);
     
     return (
       <View>
-        <Text className="text-gray-500 text-sm mb-4">Step 1: Capture photos and a short video to verify ironing and packaging quality.</Text>
+        <Text className="text-gray-500 text-sm mb-4">Step 1: Capture photos and a short video (max 15s) to verify ironing and packaging quality.</Text>
         
         <View className="flex-row gap-3 mb-4">
-          {[0, 1].map((idx) => (
-            <TouchableOpacity 
-              key={idx}
-              onPress={() => !photos[idx] ? captureMedia(false) : null}
-              disabled={uploading}
-              className={`flex-1 h-24 rounded-xl items-center justify-center overflow-hidden border-2 ${photos[idx] ? 'border-green-500' : 'border-dashed border-blue-300 bg-blue-50'}`}
-            >
-              {photos[idx] ? (
-                <Image source={{ uri: photos[idx] }} className="w-full h-full" resizeMode="cover" />
-              ) : (
-                <View className="items-center">
-                  <Camera color="#3b82f6" size={24} className="mb-1" />
-                  <Text className="text-blue-600 text-xs">Photo {idx + 1}</Text>
-                </View>
-              )}
-            </TouchableOpacity>
-          ))}
+          {[0, 1].map((idx) => {
+            const displayUri = photoPreviews[idx] || photos[idx];
+            return (
+              <TouchableOpacity 
+                key={idx}
+                onPress={() => !displayUri ? captureMedia(false) : null}
+                disabled={Boolean(displayUri)}
+                className={`flex-1 h-24 rounded-xl items-center justify-center overflow-hidden border-2 ${displayUri ? 'border-green-500' : 'border-dashed border-blue-300 bg-blue-50'}`}
+              >
+                {displayUri ? (
+                  <Image source={{ uri: displayUri }} className="w-full h-full" resizeMode="cover" />
+                ) : (
+                  <View className="items-center">
+                    <Camera color="#3b82f6" size={24} className="mb-1" />
+                    <Text className="text-blue-600 text-xs">Photo {idx + 1}</Text>
+                  </View>
+                )}
+              </TouchableOpacity>
+            );
+          })}
         </View>
 
         <TouchableOpacity 
-          onPress={() => !videoUrl ? captureMedia(true) : null}
-          disabled={uploading}
-          className={`h-16 rounded-xl flex-row items-center justify-center gap-2 mb-6 border-2 ${videoUrl ? 'border-green-500 bg-green-50' : 'border-dashed border-blue-300 bg-blue-50'}`}
+          onPress={() => !videoPreviewUri && !videoUrl ? captureMedia(true) : null}
+          disabled={Boolean(videoPreviewUri || videoUrl)}
+          className={`h-16 rounded-xl flex-row items-center justify-center gap-2 mb-6 border-2 ${videoUrl ? 'border-green-500 bg-green-50' : videoPreviewUri ? 'border-amber-400 bg-amber-50' : 'border-dashed border-blue-300 bg-blue-50'}`}
         >
-          {videoUrl ? <CheckCircle2 color="#22c55e" size={20} /> : <Video color="#3b82f6" size={20} />}
-          <Text className={`font-medium ${videoUrl ? 'text-green-600' : 'text-blue-600'}`}>
-            {videoUrl ? 'Video Uploaded Successfully' : 'Record Short Video'}
+          {videoUrl ? <CheckCircle2 color="#22c55e" size={20} /> : videoPreviewUri ? <ActivityIndicator size="small" color="#d97706" /> : <Video color="#3b82f6" size={20} />}
+          <Text className={`font-medium ${videoUrl ? 'text-green-600' : videoPreviewUri ? 'text-amber-700' : 'text-blue-600'}`}>
+            {videoUrl ? 'Video Uploaded Successfully' : videoPreviewUri ? 'Uploading Video…' : 'Record Short Video (max 15s)'}
           </Text>
         </TouchableOpacity>
 
@@ -250,18 +277,9 @@ export const PackagingVerification = ({ orderId, totalGarments, onPrint, onCompl
         </View>
 
         <TouchableOpacity
-          onPress={async () => {
-            setUploading(true);
-            try {
-              const success = await onPrint(bundles);
-              if (success) {
-                onComplete({ photos, videoUrl, bundles });
-              } else {
-                Alert.alert('Error', 'Could not record bundle count. Please try again.');
-              }
-            } finally {
-              setUploading(false);
-            }
+          onPress={() => {
+            // Pass bundles directly into completePackaging (1 callable instead of 2 sequential callables!)
+            onComplete({ photos, videoUrl, bundles });
           }}
           disabled={!canComplete || uploading}
           className={`h-14 rounded-xl flex-row items-center justify-center ${canComplete && !uploading ? 'bg-green-600' : 'bg-gray-200'}`}

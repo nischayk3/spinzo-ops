@@ -91,6 +91,7 @@ export function parseOpsProcess(id: string, snapData: Record<string, any> | null
   return {
     id,
     orderId: d.orderId ?? id,
+    parentOrderId: d.parentOrderId ?? undefined,
     userId: d.userId ?? undefined,
     vendorId: d.vendorId ?? undefined,
     steps: Array.isArray(d.steps) ? d.steps : [],

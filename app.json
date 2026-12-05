@@ -56,7 +56,8 @@
         "expo-build-properties",
         {
           "android": {
-            "usesNonExemptEncryption": false
+            "enableProguardInReleaseBuilds": true,
+            "enableShrinkResourcesInReleaseBuilds": true
           }
         }
       ],

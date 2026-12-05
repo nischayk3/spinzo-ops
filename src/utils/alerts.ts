@@ -72,6 +72,16 @@ let shouldBePlaying = false;
 let singleLoopTimeout: ReturnType<typeof setTimeout> | null = null;
 let voiceLoopGeneration = 0;
 let voiceTimeout: ReturnType<typeof setTimeout> | null = null;
+let speechActive = false;
+
+/**
+ * Returns true if any alarm audio player, repeating TTS voice loop, or active TTS utterance
+ * is currently running. Callers can guard silenceActiveAlerts() with this to avoid redundant
+ * native/JSI audio & notification teardown on every ordinary button tap.
+ */
+export function isAlertActive(): boolean {
+  return activeAlarmPlayer !== null || shouldBePlaying || voiceTimeout !== null || speechActive;
+}
 
 function stopAlarmSoundOnly() {
   alarmGeneration += 1;
@@ -261,8 +271,16 @@ function confirmBeep() {
 
 function speak(text: string) {
   try {
-    Speech.speak(text, { language: 'en-IN', rate: 1.0 });
+    speechActive = true;
+    Speech.speak(text, {
+      language: 'en-IN',
+      rate: 1.0,
+      onDone: () => { speechActive = false; },
+      onStopped: () => { speechActive = false; },
+      onError: () => { speechActive = false; },
+    });
   } catch (err) {
+    speechActive = false;
     console.warn('Speech error', err);
   }
 }
@@ -277,8 +295,17 @@ export function speakHindi(text: string) {
     // best-effort
   }
   try {
-    Speech.speak(trimmed, { language: 'hi-IN', rate: 0.90, pitch: 1.0 });
+    speechActive = true;
+    Speech.speak(trimmed, {
+      language: 'hi-IN',
+      rate: 0.90,
+      pitch: 1.0,
+      onDone: () => { speechActive = false; },
+      onStopped: () => { speechActive = false; },
+      onError: () => { speechActive = false; },
+    });
   } catch (err) {
+    speechActive = false;
     console.warn('Hindi speech error', err);
   }
 }
@@ -286,6 +313,7 @@ export function speakHindi(text: string) {
 /** Cancel any pending Hindi voice repeat timers and stop active TTS immediately */
 export function stopVoiceAlerts() {
   voiceLoopGeneration += 1;
+  speechActive = false;
   if (voiceTimeout) {
     clearTimeout(voiceTimeout);
     voiceTimeout = null;

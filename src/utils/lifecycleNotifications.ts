@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { AppState } from 'react-native';
 import { useOpsProcessStore } from '../store/opsProcessStore';
 import { useOrderFeedStore } from '../store/orderFeedStore';
 import { useAuthStore } from '../store/authStore';
@@ -21,12 +22,13 @@ export function useLifecycleNotifications() {
   const staffDoc = useOpsStaffStore(s => s.staffDoc);
   const isRider = (activeRole || staffDoc?.role) === 'rider';
 
+  const isSupervisorOrAdmin = activeRole === 'supervisor' || activeRole === 'admin' || staffDoc?.role === 'supervisor' || staffDoc?.role === 'admin';
   const processes = useOpsProcessStore(s => (isRider ? EMPTY_PROCESSES : s.processes));
   const isProcessesLoading = useOpsProcessStore(s => (isRider ? false : s.isLoading));
-  const orders = useOrderFeedStore(s => (isRider ? EMPTY_ORDERS : s.orders));
-  const isOrdersLoading = useOrderFeedStore(s => (isRider ? false : s.isLoading));
+  // Only supervisors/admins announce new orders; helpers/ironers never need to re-run on order updates
+  const orders = useOrderFeedStore(s => (isSupervisorOrAdmin ? s.orders : EMPTY_ORDERS));
+  const isOrdersLoading = useOrderFeedStore(s => (isSupervisorOrAdmin ? s.isLoading : false));
   const myUid = staffDoc?.uid;
-  const isSupervisorOrAdmin = activeRole === 'supervisor' || activeRole === 'admin' || staffDoc?.role === 'supervisor' || staffDoc?.role === 'admin';
 
   // 1. Announce Stage Transitions (Supervisors and admins only — subtle chime, never on initial reload)
   useEffect(() => {
@@ -171,9 +173,35 @@ export function useLifecycleNotifications() {
       });
     };
 
-    // Check immediately on processes change and poll every 5 seconds
-    checkWasherMilestones();
-    const interval = setInterval(checkWasherMilestones, 5000);
-    return () => clearInterval(interval);
+    // Check immediately when foreground active and poll every 5s ONLY while foregrounded
+    let interval: ReturnType<typeof setInterval> | null = null;
+    const startPolling = () => {
+      if (interval) return;
+      checkWasherMilestones();
+      interval = setInterval(checkWasherMilestones, 5000);
+    };
+    const stopPolling = () => {
+      if (interval) {
+        clearInterval(interval);
+        interval = null;
+      }
+    };
+
+    if (AppState.currentState === 'active') {
+      startPolling();
+    }
+
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        startPolling();
+      } else {
+        stopPolling();
+      }
+    });
+
+    return () => {
+      stopPolling();
+      appStateSub.remove();
+    };
   }, [processes, activeRole, myUid, isSupervisorOrAdmin, isOnShift, isOnBreak, rosterHelpers]);
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { View, Text, ScrollView, TouchableOpacity, ActivityIndicator, TextInput, Linking, Modal } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { 
@@ -16,6 +16,7 @@ import { getHelperLiveTasks } from '../../utils/rosterTasks';
 import { useResponsive } from '../../utils/useResponsive';
 import { useNavigation } from '@react-navigation/native';
 import { OperationsRecordSheet } from './OperationsRecordSheet';
+import { FloorWorkloadSheet } from './FloorWorkloadSheet';
 import { SupervisorRiderRouteModal } from '../../components/Supervisor/SupervisorRiderRouteModal';
 import { SupervisorHelperTasksModal } from '../../components/Supervisor/SupervisorHelperTasksModal';
 import { AssignRiderModal } from '../../components/Supervisor/AssignRiderModal';
@@ -56,11 +57,16 @@ const calcDuration = (start: any, end: any): string => {
 };
 
 export function SupervisorDashboardScreen() {
-  const { orders, initialize } = useOrderFeedStore();
+  const orders = useOrderFeedStore(s => s.orders);
+  const historicalOrders = useOrderFeedStore(s => s.historicalOrders);
+  const initialize = useOrderFeedStore(s => s.initialize);
+  const fetchHistoricalOrdersByDateRange = useOrderFeedStore(s => s.fetchHistoricalOrdersByDateRange);
+  const fetchRecentCompletedOrders = useOrderFeedStore(s => s.fetchRecentCompletedOrders);
   const [showRecordSheet, setShowRecordSheet] = useState(false);
+  const [showWorkloadSheet, setShowWorkloadSheet] = useState(false);
   const processes = useOpsProcessStore(s => s.processes);
   const user = useAuthStore(s => s.user);
-  const { roster } = useStaffRosterStore();
+  const roster = useStaffRosterStore(s => s.roster);
   const resources = useStoreResourcesStore(s => s.resources);
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const { isWideDesktop, isDesktop, isTablet, maxContainerStyle } = useResponsive();
@@ -80,6 +86,27 @@ export function SupervisorDashboardScreen() {
     initialize();
   }, [initialize]);
 
+  // Fetch session-cached completed orders for the active benchmark window (includes Today by default)
+  // so Today's Revenue, Delivered Today, and 1d/7d/15d/30d benchmarks stay accurate with active-only orderFeedStore.
+  useEffect(() => {
+    const daysMap: Record<string, number> = { '1d': 1, '7d': 7, '15d': 15, '30d': 30 };
+    const days = daysMap[benchmarkFilter] || 1;
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startMs = todayStart - (days - 1) * 24 * 60 * 60 * 1000;
+    const endMs = todayStart + 24 * 60 * 60 * 1000;
+    fetchHistoricalOrdersByDateRange(startMs, endMs).catch(() => {});
+  }, [benchmarkFilter, fetchHistoricalOrdersByDateRange]);
+
+  // Merge live active orders + session-cached historical orders (deduped by id, live wins)
+  const allOrders = useMemo(() => {
+    if (historicalOrders.length === 0) return orders;
+    const map = new Map<string, FeedOrder>();
+    for (const o of historicalOrders) map.set(o.id, o);
+    for (const o of orders) map.set(o.id, o);
+    return Array.from(map.values());
+  }, [orders, historicalOrders]);
+
   // Inbound queue = orders awaiting pickup processing (Express orders ALWAYS remain visible at top of active queues AND in Express/Urgent tab!)
   const inbound = useMemo(() => {
     const base = orders
@@ -88,7 +115,7 @@ export function SupervisorDashboardScreen() {
     return sortByPickupTimeAsc(base);
   }, [orders]);
 
-  const stats = useMemo(() => dayRevenue(orders), [orders]);
+  const stats = useMemo(() => dayRevenue(allOrders), [allOrders]);
 
   const activeExpressOrders = useMemo(() => {
     return orders.filter(o => isExpressOrder(o) && o.status !== 'delivered' && o.status !== 'cancelled');
@@ -111,16 +138,25 @@ export function SupervisorDashboardScreen() {
   }, [orders]);
 
   const [searchResults, setSearchResults] = useState<any[]>([]);
+  const hasSearchQuery = searchQuery.trim().length > 0;
+  const searchHistoryFetchedRef = useRef(false);
+
+  useEffect(() => {
+    if (!hasSearchQuery || searchHistoryFetchedRef.current) return;
+    searchHistoryFetchedRef.current = true;
+    fetchRecentCompletedOrders(60).catch(() => {});
+  }, [hasSearchQuery, fetchRecentCompletedOrders]);
+
   useEffect(() => {
     if (!searchQuery.trim()) {
       setSearchResults([]);
       return;
     }
     const timer = setTimeout(() => {
-      setSearchResults(orders.filter(o => matchOrderSearch(o, searchQuery)).slice(0, 16));
+      setSearchResults(allOrders.filter(o => matchOrderSearch(o, searchQuery)).slice(0, 16));
     }, 250);
     return () => clearTimeout(timer);
-  }, [searchQuery, orders]);
+  }, [searchQuery, allOrders]);
 
   const filteredInbound = useMemo(() => {
     if (inboundFilter === 'today_pickups') {
@@ -172,7 +208,7 @@ export function SupervisorDashboardScreen() {
     const activeCount = (status: string) => orders.filter(o => o.status === status).length;
     
     // Count ONLY orders delivered TODAY (not all historical orders)
-    const deliveredTodayCount = orders.filter(o => {
+    const deliveredTodayCount = allOrders.filter(o => {
       if (o.status !== 'delivered') return false;
       const t = (o as any).deliveredAt || (o as any).deliveryCompletedAt || (o as any).updatedAt || o.createdAt;
       return isToday(t);
@@ -192,7 +228,7 @@ export function SupervisorDashboardScreen() {
       totalActive,
       deliveredToday: deliveredTodayCount,
     };
-  }, [orders]);
+  }, [orders, allOrders]);
 
   // Stage timing benchmarks: completed averages computed over selected time window (1D / 7D / 15D / 30D)
   const stageBenchmarks = useMemo(() => {
@@ -229,7 +265,7 @@ export function SupervisorDashboardScreen() {
     };
 
     // 1. Accumulate from completed orders in feed
-    orders.forEach(o => {
+    allOrders.forEach(o => {
       const orderMs = getMs(o.createdAt || (o as any).updatedAt);
       if (orderMs && orderMs < cutoffMs) return;
 
@@ -308,7 +344,7 @@ export function SupervisorDashboardScreen() {
 
     // Pickup benchmark: average time from createdAt → pickedUpAt
     let pickupTotal = 0, pickupCount = 0;
-    orders.forEach(o => {
+    allOrders.forEach(o => {
       const oMs = getMs(o.createdAt);
       const pickTs = o.pickedUpAt || (o as any).pickupCompletedAt;
       if (!pickTs) return;
@@ -323,7 +359,7 @@ export function SupervisorDashboardScreen() {
 
     // Delivery benchmark: average time from readyAt → deliveredAt
     let deliveryTotal = 0, deliveryCount = 0;
-    orders.forEach(o => {
+    allOrders.forEach(o => {
       const delTs = o.deliveredAt || (o as any).deliveryCompletedAt;
       if (!delTs) return;
       const delMs = getMs(delTs);
@@ -337,7 +373,7 @@ export function SupervisorDashboardScreen() {
     const deliveryAvg = deliveryCount > 0 ? Math.round(deliveryTotal / deliveryCount) : null;
 
     return { stages: benchRows, pickupAvg, pickupCount, deliveryAvg, deliveryCount };
-  }, [orders, processes, benchmarkFilter]);
+  }, [allOrders, processes, benchmarkFilter]);
 
   const renderInboundCard = (o: FeedOrder) => {
     const chips = parseOrderTokens(o.tokens, o.tokenNumber, o.items);
@@ -672,13 +708,19 @@ export function SupervisorDashboardScreen() {
               )}
             </View>
 
-            {/* Right: Hardware Capacity Badges + Records Button */}
-            <View className="flex-row items-center gap-1.5 bg-white border border-slate-200/90 p-1 rounded-xl shadow-2xs">
+            {/* Right: Hardware Capacity Badges + Records & Floor Loads Buttons */}
+            <View className="flex-row flex-wrap items-center gap-1.5 bg-white border border-slate-200/90 p-1 rounded-xl shadow-2xs">
               <TouchableOpacity
                 onPress={() => setShowRecordSheet(true)}
                 className="bg-purple-100 px-2 py-0.5 rounded-md active:bg-purple-200"
               >
                 <Text className="text-purple-800 font-extrabold text-[11px]">📊 Records</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setShowWorkloadSheet(true)}
+                className="bg-amber-100 px-2 py-0.5 rounded-md active:bg-amber-200"
+              >
+                <Text className="text-amber-900 font-extrabold text-[11px]">🧺 Loads</Text>
               </TouchableOpacity>
               <View className="bg-purple-50 px-2 py-0.5 rounded-md">
                 <Text className="text-purple-800 font-extrabold text-[11px]">🌀 {resources.washers} Washers</Text>
@@ -1220,6 +1262,16 @@ export function SupervisorDashboardScreen() {
 
       <Modal visible={showRecordSheet} animationType="slide" onRequestClose={() => setShowRecordSheet(false)}>
         <OperationsRecordSheet onClose={() => setShowRecordSheet(false)} />
+      </Modal>
+
+      <Modal visible={showWorkloadSheet} animationType="slide" onRequestClose={() => setShowWorkloadSheet(false)}>
+        <FloorWorkloadSheet
+          onClose={() => setShowWorkloadSheet(false)}
+          onOpenOrder={(orderId, processId) => {
+            setShowWorkloadSheet(false);
+            navigation.navigate('OrderDetail', { orderId, processId });
+          }}
+        />
       </Modal>
 
       <AssignRiderModal

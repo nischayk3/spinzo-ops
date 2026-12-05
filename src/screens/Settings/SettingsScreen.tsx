@@ -67,26 +67,45 @@ const formatStaffName = (name?: string, fallback = 'Staff'): string => {
 
 const isNumericTestName = (name: string): boolean => /^\d+$/.test(name.trim());
 
+// Session cache for config/opsStaff so re-mounting SettingsScreen doesn't re-read Firestore
+let cachedOpsStaffRoster: OpsStaffRoster | null = null;
+
 export function SettingsScreen() {
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
-  const { user, activeRole, logout } = useAuthStore();
-  const { staffDoc, goOnShift, goOffShift, error, clearActiveHelperTask } = useOpsStaffStore();
+  const user = useAuthStore(s => s.user);
+  const activeRole = useAuthStore(s => s.activeRole);
+  const logout = useAuthStore(s => s.logout);
+  const authRoster = useAuthStore(s => (s as any).roster as OpsStaffRoster | null | undefined);
+
+  const staffDoc = useOpsStaffStore(s => s.staffDoc);
+  const goOnShift = useOpsStaffStore(s => s.goOnShift);
+  const goOffShift = useOpsStaffStore(s => s.goOffShift);
+  const error = useOpsStaffStore(s => s.error);
+  const clearActiveHelperTask = useOpsStaffStore(s => s.clearActiveHelperTask);
+
   const resources = useStoreResourcesStore(s => s.resources);
-  const { roster, initialize: initRoster } = useStaffRosterStore();
-  const { orders, initialize: initOrderFeed } = useOrderFeedStore();
+
+  const roster = useStaffRosterStore(s => s.roster);
+  const initRoster = useStaffRosterStore(s => s.initialize);
+
+  const orders = useOrderFeedStore(s => s.orders);
+  const initOrderFeed = useOrderFeedStore(s => s.initialize);
+
   const processes = useOpsProcessStore(s => s.processes);
-  const {
-    rules: helperRules,
-    loaded: rulesLoaded,
-    subscribe: subscribeHelperRules,
-    toggleHelperStageRule,
-  } = useHelperRulesStore();
+
+  const helperRules = useHelperRulesStore(s => s.rules);
+  const rulesLoaded = useHelperRulesStore(s => s.loaded);
+  const subscribeHelperRules = useHelperRulesStore(s => s.subscribe);
+  const toggleHelperStageRule = useHelperRulesStore(s => s.toggleHelperStageRule);
+
   const { isDesktop, isTablet, maxContainerStyle } = useResponsive();
 
   const [activeTab, setActiveTab] = useState<SupervisorTabKey>('rules');
   const [isUpdating, setIsUpdating] = useState(false);
   const [maintenanceSuccess, setMaintenanceSuccess] = useState<string | null>(null);
-  const [opsStaffRoster, setOpsStaffRoster] = useState<OpsStaffRoster | null>(null);
+  const [opsStaffRoster, setOpsStaffRoster] = useState<OpsStaffRoster | null>(
+    () => authRoster ?? cachedOpsStaffRoster
+  );
   const [savingCell, setSavingCell] = useState<string | null>(null);
   const [showTestAccounts, setShowTestAccounts] = useState(false);
   const [fineRulesExpanded, setFineRulesExpanded] = useState(false);
@@ -103,11 +122,24 @@ export function SettingsScreen() {
     initOrderFeed();
     subscribeHelperRules();
 
+    // Reuse roster from authStore or session cache before hitting Firestore
+    if (authRoster) {
+      cachedOpsStaffRoster = authRoster;
+      setOpsStaffRoster(authRoster);
+      return;
+    }
+    if (cachedOpsStaffRoster) {
+      setOpsStaffRoster(cachedOpsStaffRoster);
+      return;
+    }
+
     let cancelled = false;
     getDoc(doc(db, 'config', 'opsStaff'))
       .then((snap) => {
         if (!cancelled && snap.exists()) {
-          setOpsStaffRoster(snap.data() as OpsStaffRoster);
+          const data = snap.data() as OpsStaffRoster;
+          cachedOpsStaffRoster = data;
+          setOpsStaffRoster(data);
         }
       })
       .catch((err) => {
@@ -117,7 +149,7 @@ export function SettingsScreen() {
     return () => {
       cancelled = true;
     };
-  }, [isSupervisor, initRoster, initOrderFeed, subscribeHelperRules]);
+  }, [isSupervisor, authRoster, initRoster, initOrderFeed, subscribeHelperRules]);
 
   const helperRuleRows = useMemo<StaffRuleRow[]>(() => {
     const map = new Map<string, StaffRuleRow>();

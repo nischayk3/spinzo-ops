@@ -72,49 +72,49 @@ export function EditOrderModal({ visible, onClose, order }: EditOrderModalProps)
   );
 
   useEffect(() => {
-    if (order && order.items) {
-      const initialItems = JSON.parse(JSON.stringify(order.items)).map((it: any) => {
-        const sid = (it.serviceId || it.serviceType || '').toLowerCase();
-        const isWF = sid === 'wash_fold';
-        const isWI = sid === 'wash_iron';
-        const isIroningOnly = sid === 'ironing' || sid === 'ironing_addon' || it.serviceName?.toLowerCase().includes('ironing');
-        const normalized = {
-          ...it,
-          isExpress: Boolean(orderIsExpress || it.isExpress),
-          serviceId: sid,
-          serviceType: it.serviceType || sid,
-          weight: it.weight ?? (it.unit === 'kg' && it.quantity ? it.quantity : ((isWF || isWI || sid === 'premium_laundry') ? 5 : undefined)),
-          ironingEnabled: isWF ? Boolean(it.ironingEnabled) : undefined,
-          ironingCount: isWF && it.ironingEnabled ? (it.ironingCount || 0) : (isIroningOnly ? (it.ironingCount || it.clothesCount || it.quantity || 1) : 0),
-          clothesCount: (isWF || isWI) ? undefined : (it.clothesCount || it.ironingCount || it.quantity || 1),
-          mediumCount: it.mediumCount || 0,
-          heavyCount: it.heavyCount || 0,
-        };
-        // Re-price Express lines on open so an order previously saved at the
-        // standard rate is corrected back to the 1.55x Express price.
-        if (orderIsExpress && !normalized.isCreditItem && EXPRESS_ELIGIBLE_SERVICES.includes(sid)) {
-          normalized.totalPrice = calculateItemPrice(normalized);
-        }
-        return normalized;
-      });
-      setItems(initialItems);
-      setDiscount(order.billDetails?.discount || 0);
-      const fee = order.billDetails?.deliveryFee || 0;
-      setDeliveryFee(fee);
-      const initialItemTotal = order.billDetails?.itemTotal || order.totalAmount || 0;
-      setItemTotal(initialItemTotal);
-      setGrandTotal(order.billDetails?.total || order.totalAmount || 0);
-    }
-  }, [order]);
+    if (!visible || !order || !order.items) return;
+    const initialItems = JSON.parse(JSON.stringify(order.items)).map((it: any) => {
+      const sid = (it.serviceId || it.serviceType || '').toLowerCase();
+      const isWF = sid === 'wash_fold';
+      const isWI = sid === 'wash_iron';
+      const isIroningOnly = sid === 'ironing' || sid === 'ironing_addon' || it.serviceName?.toLowerCase().includes('ironing');
+      const normalized = {
+        ...it,
+        isExpress: Boolean(orderIsExpress || it.isExpress),
+        serviceId: sid,
+        serviceType: it.serviceType || sid,
+        weight: it.weight ?? (it.unit === 'kg' && it.quantity ? it.quantity : ((isWF || isWI || sid === 'premium_laundry') ? 5 : undefined)),
+        ironingEnabled: isWF ? Boolean(it.ironingEnabled) : undefined,
+        ironingCount: isWF && it.ironingEnabled ? (it.ironingCount || 0) : (isIroningOnly ? (it.ironingCount || it.clothesCount || it.quantity || 1) : 0),
+        clothesCount: (isWF || isWI) ? undefined : (it.clothesCount || it.ironingCount || it.quantity || 1),
+        mediumCount: it.mediumCount || 0,
+        heavyCount: it.heavyCount || 0,
+      };
+      // Re-price Express lines on open so an order previously saved at the
+      // standard rate is corrected back to the 1.55x Express price.
+      if (orderIsExpress && !normalized.isCreditItem && EXPRESS_ELIGIBLE_SERVICES.includes(sid)) {
+        normalized.totalPrice = calculateItemPrice(normalized);
+      }
+      return normalized;
+    });
+    setItems(initialItems);
+    setDiscount(order.billDetails?.discount || 0);
+    const fee = order.billDetails?.deliveryFee || 0;
+    setDeliveryFee(fee);
+    const initialItemTotal = order.billDetails?.itemTotal || order.totalAmount || 0;
+    setItemTotal(initialItemTotal);
+    setGrandTotal(order.billDetails?.total || order.totalAmount || 0);
+  }, [visible, order]);
 
   // Recalculate totals whenever items change
   useEffect(() => {
+    if (!visible) return;
     const newItemTotal = items.reduce((sum, item) => sum + (item.totalPrice || 0), 0);
     setItemTotal(newItemTotal);
     const newDeliveryFee = calculateDeliveryFee(items);
     setDeliveryFee(newDeliveryFee);
     setGrandTotal(newItemTotal + newDeliveryFee - discount);
-  }, [items, discount]);
+  }, [visible, items, discount]);
 
   const updateItem = (index: number, updates: any) => {
     const newItems = [...items];
@@ -266,7 +266,7 @@ export function EditOrderModal({ visible, onClose, order }: EditOrderModalProps)
     try {
       const rawOrderId = order.orderId || order.id || '';
       const orderId = rawOrderId.includes('__') ? rawOrderId.split('__')[0] : rawOrderId;
-      const callable = httpsCallable(functions, 'opsProcessing');
+      const callable = httpsCallable(functions, 'opsProcessingAsia');
       const res: any = await callable({
         orderId,
         userId: order.userId || '',

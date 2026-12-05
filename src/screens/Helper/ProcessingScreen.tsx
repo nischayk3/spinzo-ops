@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { View, Text, ScrollView, TouchableOpacity, ActivityIndicator, Linking, TextInput, Platform } from 'react-native';
+import React, { useEffect, useMemo, useState, useCallback } from 'react';
+import { View, Text, ScrollView, SectionList, TouchableOpacity, ActivityIndicator, Linking, TextInput, Platform } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -9,7 +9,7 @@ import { useOpsProcessStore } from '../../store/opsProcessStore';
 import { useOrderFeedStore } from '../../store/orderFeedStore';
 import { serviceSummary, FeedOrder, orderTotal } from '../../utils/orderFeed';
 import { currentStep, isDone, myInProgress, stage, stepLabel, stepQueue, isMachineStep, OpsProcess } from '../../utils/opsProcess';
-import { computeOrderUrgency, compareOrdersForOps, formatCompactDuration, toEpochMs } from '../../utils/orderUrgency';
+import { computeOrderUrgency, compareOrdersForOps, formatCompactDuration, toEpochMs, OrderUrgencyInfo } from '../../utils/orderUrgency';
 import type { RootStackParamList } from '../../navigation/RootNavigator';
 import { WorkflowSteps } from '../../components/WorkflowSteps';
 import { FloatingTaskCard } from '../../components/FloatingTaskCard';
@@ -18,11 +18,12 @@ import { useStoreResourcesStore } from '../../store/storeResourcesStore';
 import { useHelperRulesStore } from '../../store/helperRulesStore';
 import { isHelperAllowedForStage } from '../../utils/helperEligibility';
 import { useResponsive } from '../../utils/useResponsive';
-import { stopAlarm } from '../../utils/alerts';
+import { stopAlarm, isAlertActive } from '../../utils/alerts';
 import { clearAssignmentNotifications } from '../../utils/systemNotifications';
 import { SpinzoOverlay } from 'spinzo-overlay';
 
 const silenceActiveAlerts = () => {
+  if (!isAlertActive()) return;
   stopAlarm();
   clearAssignmentNotifications();
   if (Platform.OS === 'android') {
@@ -65,7 +66,21 @@ interface QueueItem {
   process?: OpsProcess;
 }
 
-const LiveTimer = ({ startTimeMs }: { startTimeMs: number }) => {
+interface AssignModalState {
+  visible: boolean;
+  processId: string;
+  stepName?: string;
+  orderId: string;
+  userId: string;
+}
+
+interface ProcessSection {
+  key: 'mine' | 'inProgress' | 'pending';
+  title: string;
+  data: QueueItem[];
+}
+
+const LiveTimer = React.memo(function LiveTimer({ startTimeMs }: { startTimeMs: number }) {
   const [, setTick] = useState(0);
   useEffect(() => {
     const interval = setInterval(() => setTick(t => t + 1), 1000);
@@ -76,7 +91,7 @@ const LiveTimer = ({ startTimeMs }: { startTimeMs: number }) => {
   const m = Math.floor((diff % 3600) / 60);
   const s = diff % 60;
   return <Text className="font-bold text-xs text-[#994bff]">{h.toString().padStart(2,'0')}:{m.toString().padStart(2,'0')}:{s.toString().padStart(2,'0')}</Text>;
-};
+});
 
 const formatWeightKg = (kg: number): string => {
   const rounded = Math.round(kg * 10) / 10;
@@ -146,29 +161,363 @@ const getStageEnteredMs = (p?: OpsProcess, cur?: string | null): number | null =
   );
 };
 
+interface ProcessCardProps {
+  item: QueueItem;
+  order?: FeedOrder;
+  urgency: OrderUrgencyInfo;
+  userId: string;
+  role: AppRole;
+  nowMs: number;
+  onPress: (item: QueueItem) => void;
+  onOpenAssign: (data: AssignModalState) => void;
+}
+
+const ProcessCard = React.memo(function ProcessCard({
+  item,
+  order,
+  urgency,
+  userId,
+  role,
+  nowMs,
+  onPress,
+  onOpenAssign,
+}: ProcessCardProps) {
+  const p = item.process;
+  const cur = p ? currentStep(p) : null;
+  const curStage = p && cur ? stage(p, cur) : undefined;
+  const done = p ? isDone(p) : false;
+  const isMachine = cur ? isMachineStep(cur) : false;
+  const startMs = toEpochMs(curStage?.startedAt) ?? 0;
+  const isCycleDone = isMachine && !!curStage?.startedAt && startMs > 0 && (nowMs - startMs) >= 1_800_000; // >= 30 mins
+
+  const isMine = p && myInProgress(p, userId);
+  const stepArr = p?.steps || [];
+  const currentIndex = cur ? stepArr.indexOf(cur) : (done ? stepArr.length : 0);
+
+  const serviceText = p?.serviceLabel || (order ? serviceSummary(order) : '');
+  const sToken = p?.tokenNumber || (p?.serviceType && order?.tokens?.[p.serviceType]) || order?.tokenNumber;
+  const loadTelemetry = getLoadTelemetry(order, p);
+
+  const stageEnteredMs = getStageEnteredMs(p, cur);
+  const stageDwellMs = stageEnteredMs !== null ? Math.max(0, nowMs - stageEnteredMs) : 0;
+  const showStageDwell = !!cur && !done && stageDwellMs >= 3_600_000;
+
+  const isCritical = urgency.isStalled48h || urgency.isOverdue;
+  const isExpressOnly = !isCritical && urgency.isExpress;
+  const isAgingOnly = !isCritical && !isExpressOnly && urgency.isAging24h;
+
+  const cardBorderClass = isCritical
+    ? 'border border-red-400 bg-white'
+    : isExpressOnly
+    ? 'border border-orange-400 bg-white'
+    : isAgingOnly
+    ? 'border border-amber-300 bg-white'
+    : 'border border-gray-200/80 bg-white';
+
+  const slaPillStyle = (() => {
+    if (isCritical) {
+      return {
+        wrap: 'bg-red-600 border border-red-700',
+        text: 'text-white',
+        label: urgency.isStalled48h ? '48h+ STALLED' : urgency.slaLabel,
+      };
+    }
+    if (urgency.remainingMs !== null && (urgency.isExpress || urgency.remainingMs <= 4 * 3_600_000)) {
+      return {
+        wrap: 'bg-amber-50 border border-amber-300',
+        text: 'text-amber-800',
+        label: urgency.slaLabel,
+      };
+    }
+    if (urgency.remainingMs !== null) {
+      return {
+        wrap: 'bg-emerald-50 border border-emerald-200',
+        text: 'text-emerald-700',
+        label: urgency.slaLabel,
+      };
+    }
+    return null;
+  })();
+
+  const targetSlotText = [order?.deliveryDate, order?.deliverySlot || order?.deliveryTime]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+
+  const pickupNote = (p as any)?.pickupNote || order?.pickupNote;
+
+  return (
+    <TouchableOpacity
+      onPress={() => onPress(item)}
+      className={`rounded-2xl mb-2.5 overflow-hidden ${cardBorderClass} active:opacity-90`}
+    >
+      {/* Slim Top Priority Banner */}
+      {isCritical ? (
+        <View className="bg-red-600 px-3 py-1 flex-row items-center justify-between">
+          <View className="flex-row items-center">
+            <AlertTriangle size={11} color="#ffffff" />
+            <Text className="text-white font-black text-[10px] uppercase tracking-wider ml-1">
+              {urgency.isStalled48h ? '48H+ STALLED — PRIORITIZE' : 'SLA OVERDUE — PRIORITIZE'}
+            </Text>
+          </View>
+          {urgency.isExpress && (
+            <Text className="text-red-100 font-extrabold text-[9px] uppercase">EXPRESS</Text>
+          )}
+        </View>
+      ) : isExpressOnly ? (
+        <View className="bg-orange-500 px-3 py-1 flex-row items-center justify-between">
+          <View className="flex-row items-center">
+            <Zap size={11} color="#ffffff" />
+            <Text className="text-white font-black text-[10px] uppercase tracking-wider ml-1">
+              EXPRESS 6–8H
+            </Text>
+          </View>
+          <Text className="text-orange-100 font-extrabold text-[9px] uppercase">PROCESS FIRST</Text>
+        </View>
+      ) : null}
+
+      <View className="p-3">
+        {/* Row 1: Order ID, Token, Service (once), Price */}
+        <View className="flex-row items-start justify-between gap-2">
+          <View className="flex-1 flex-row items-center flex-wrap gap-1">
+            <Text className="text-gray-900 font-extrabold text-sm" numberOfLines={1}>
+              #{order?.shortId?.toUpperCase() || item.orderId.substring(0, 6).toUpperCase()}
+              {p && p.siblingCount && p.siblingCount > 1
+                ? `-${p.serviceType?.toUpperCase().substring(0, 2)}${p.loadCount && p.loadCount > 1 ? `-L${p.loadIndex || 1}` : ''}`
+                : ''}
+            </Text>
+            {!!sToken && (
+              <View className="bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
+                <Text className="text-amber-800 font-bold text-[11px]">T-{sToken}</Text>
+              </View>
+            )}
+            {!!serviceText && (
+              <View className="bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200">
+                <Text className="text-blue-700 font-bold text-[11px]" numberOfLines={1}>{serviceText}</Text>
+              </View>
+            )}
+            {isCycleDone && (
+              <View className="bg-emerald-500 px-1.5 py-0.5 rounded flex-row items-center gap-0.5">
+                <Check size={10} color="#ffffff" />
+                <Text className="text-white font-extrabold text-[10px] uppercase">Ready</Text>
+              </View>
+            )}
+          </View>
+          <Text className="text-gray-900 font-extrabold text-sm shrink-0">
+            ₹{order ? orderTotal(order) : '—'}
+          </Text>
+        </View>
+
+        {/* Compact Workflow Progress */}
+        {p && (
+          <View className="mt-1.5">
+            <WorkflowSteps steps={stepArr} currentIndex={currentIndex} />
+          </View>
+        )}
+
+        {/* Row 2: Customer + Phone & Delivery SLA Pill */}
+        <View className="flex-row items-center justify-between gap-2 mt-2">
+          <View className="flex-1 min-w-0">
+            <Text className="text-gray-900 font-bold text-sm" numberOfLines={1}>
+              {order?.customerName || 'Unknown Customer'}
+            </Text>
+            {!!order?.customerPhone && (
+              <TouchableOpacity
+                onPress={() => Linking.openURL(`tel:${order.customerPhone}`)}
+                className="flex-row items-center self-start mt-0.5"
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <Phone size={11} color="#64748B" />
+                <Text className="text-gray-500 text-[11px] ml-1">{order.customerPhone}</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+
+          {slaPillStyle && (
+            <View className={`px-2 py-0.5 rounded-full shrink-0 ${slaPillStyle.wrap}`}>
+              <Text className={`font-extrabold text-[11px] ${slaPillStyle.text}`}>
+                {slaPillStyle.label}
+              </Text>
+            </View>
+          )}
+        </View>
+
+        {/* Row 3: Turnaround, Load & Dwell Telemetry */}
+        <View className="flex-row items-center flex-wrap gap-1.5 mt-2">
+          {urgency.pickedUpMs !== null && (
+            <View className="flex-row items-center bg-gray-100 px-2 py-0.5 rounded-md">
+              <Clock size={10} color="#64748B" />
+              <Text className="text-gray-700 text-[11px] font-medium ml-1">
+                Picked: {urgency.pickedUpShort} · {urgency.ageLabel}
+              </Text>
+            </View>
+          )}
+
+          {!!loadTelemetry && (
+            <View className="flex-row items-center bg-purple-50 border border-purple-200/80 px-2 py-0.5 rounded-md">
+              <Shirt size={10} color="#7e22ce" />
+              <Text className="text-purple-800 font-bold text-[11px] ml-1">{loadTelemetry}</Text>
+            </View>
+          )}
+
+          {showStageDwell && cur && (
+            <View className="flex-row items-center bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-md">
+              <Hourglass size={10} color="#b45309" />
+              <Text className="text-amber-800 font-semibold text-[11px] ml-1">
+                In {stepLabel(cur)} · {formatCompactDuration(stageDwellMs)}
+              </Text>
+            </View>
+          )}
+
+          {!!targetSlotText && (
+            <View className="flex-row items-center bg-blue-50/80 border border-blue-200/60 px-2 py-0.5 rounded-md">
+              <MapPin size={10} color="#2563eb" />
+              <Text className="text-blue-800 font-semibold text-[11px] ml-1" numberOfLines={1}>
+                {targetSlotText}
+              </Text>
+            </View>
+          )}
+        </View>
+
+        {Boolean(pickupNote) && (
+          <View className="bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 mt-1.5">
+            <Text className="text-amber-900 text-[11px]" numberOfLines={2}>
+              <Text className="font-bold">Note: </Text>{pickupNote}
+            </Text>
+          </View>
+        )}
+
+        {/* Row 4: Footer — Assignee/Machine Chips & Action CTA */}
+        <View className="flex-row items-center justify-between gap-2 mt-2.5 pt-2 border-t border-gray-100">
+          <View className="flex-1 flex-row items-center flex-wrap gap-1.5">
+            {curStage?.assignee ? (
+              <TouchableOpacity
+                disabled={role !== 'supervisor' && role !== 'admin'}
+                onPress={() => {
+                  if (p) {
+                    onOpenAssign({
+                      visible: true,
+                      processId: p.id,
+                      stepName: cur ? stepLabel(cur) : undefined,
+                      orderId: item.orderId,
+                      userId: order?.userId || '',
+                    });
+                  }
+                }}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                className="flex-row items-center bg-[#994bff]/10 px-2 py-1 rounded-full border border-[#994bff]/25 active:opacity-70"
+              >
+                <User size={11} color="#994bff" />
+                <Text className="text-[#994bff] font-bold text-[11px] ml-1">
+                  {curStage.assigneeName ? (curStage.assigneeName.charAt(0).toUpperCase() + curStage.assigneeName.slice(1)) : 'Staff'}
+                  {(role === 'supervisor' || role === 'admin') ? ' · Reassign' : ''}
+                </Text>
+              </TouchableOpacity>
+            ) : p ? (
+              <TouchableOpacity
+                disabled={role !== 'supervisor' && role !== 'admin'}
+                onPress={() => {
+                  onOpenAssign({
+                    visible: true,
+                    processId: p.id,
+                    stepName: cur ? stepLabel(cur) : undefined,
+                    orderId: item.orderId,
+                    userId: order?.userId || '',
+                  });
+                }}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                className="flex-row items-center bg-slate-100 px-2 py-1 rounded-full border border-slate-200 active:opacity-70"
+              >
+                <Clock size={11} color="#64748B" />
+                <Text className="text-slate-600 font-bold text-[11px] ml-1">
+                  {isMachine ? 'Waiting Machine' : 'Unassigned'}{(role === 'supervisor' || role === 'admin') ? ' · Assign' : ''}
+                </Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                disabled={role !== 'supervisor' && role !== 'admin'}
+                onPress={() => {
+                  onOpenAssign({
+                    visible: true,
+                    processId: item.orderId,
+                    stepName: 'Tagging',
+                    orderId: item.orderId,
+                    userId: order?.userId || '',
+                  });
+                }}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                className="flex-row items-center bg-purple-50 px-2 py-1 rounded-full border border-purple-200 active:opacity-70"
+              >
+                <AlertTriangle size={11} color="#994bff" />
+                <Text className="text-[#994bff] font-bold text-[11px] ml-1">
+                  New Inbound{(role === 'supervisor' || role === 'admin') ? ' · Assign' : ''}
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {!!curStage?.machineName && (!isMachine || !!curStage?.startedAt) && (
+              <View className="flex-row items-center bg-teal-50 px-2 py-1 rounded-full border border-teal-200">
+                <Text className="text-teal-700 font-bold text-[11px]">
+                  {curStage.machineName.includes('Washer') ? '🫧 ' : curStage.machineName.includes('Dryer') ? '💨 ' : '👔 '}
+                  {curStage.machineName}
+                </Text>
+              </View>
+            )}
+          </View>
+
+          {/* Right Action / Live Clock */}
+          <View className="shrink-0">
+            {isCycleDone ? (
+              <TouchableOpacity
+                onPress={() => onPress(item)}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                className="bg-emerald-500 px-3 py-1.5 rounded-xl flex-row items-center gap-1 active:opacity-80"
+              >
+                <Check size={13} color="#ffffff" />
+                <Text className="text-white font-extrabold text-xs">Unload</Text>
+              </TouchableOpacity>
+            ) : isMine && startMs > 0 ? (
+              <View className="bg-[#994bff]/10 border border-[#994bff]/20 px-2.5 py-1 rounded-xl flex-row items-center gap-1.5">
+                <View className="w-2 h-2 rounded-full bg-red-500" />
+                <LiveTimer startTimeMs={startMs} />
+              </View>
+            ) : !isMine && (cur === 'tagging' || !p) ? (
+              <TouchableOpacity
+                onPress={() => onPress(item)}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                className="bg-[#994bff] px-3 py-1.5 rounded-xl active:opacity-80"
+              >
+                <Text className="text-white font-bold text-xs">Start Tagging</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        </View>
+      </View>
+    </TouchableOpacity>
+  );
+});
+
 function SupervisorFeed() {
-  const user = useAuthStore(s => s.user);
+  const userId = useAuthStore(s => s.user?.id || '');
+  const userPhone = useAuthStore(s => s.user?.phone);
   const authRole = useAuthStore(s => s.activeRole) as AppRole;
-  
-  // We no longer have local sub-role selection for helpers.
-  // The role is simply their activeRole.
   const role = authRole || 'helper';
   
-  const { processes, isLoading, error, initialize, startStep, completeStep, drainWaitingOpsQueues } = useOpsProcessStore();
+  const processes = useOpsProcessStore(s => s.processes);
+  const isLoading = useOpsProcessStore(s => s.isLoading);
+  const error = useOpsProcessStore(s => s.error);
+  const initialize = useOpsProcessStore(s => s.initialize);
+  const drainWaitingOpsQueues = useOpsProcessStore(s => s.drainWaitingOpsQueues);
   const resources = useStoreResourcesStore(s => s.resources);
   const helperRules = useHelperRulesStore(s => s.rules);
   const subscribeHelperRules = useHelperRulesStore(s => s.subscribe);
-  const { orders, initialize: initializeFeed } = useOrderFeedStore();
+  const orders = useOrderFeedStore(s => s.orders);
+  const orderByIdRecord = useOrderFeedStore(s => s.orderById);
+  const initializeFeed = useOrderFeedStore(s => s.initialize);
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const { isDesktop, isTablet, maxContainerStyle } = useResponsive();
 
-  const [assignModalData, setAssignModalData] = useState<{
-    visible: boolean;
-    processId: string;
-    stepName?: string;
-    orderId: string;
-    userId: string;
-  } | null>(null);
+  const [assignModalData, setAssignModalData] = useState<AssignModalState | null>(null);
 
   const tabs = getTabsForRole(role);
   const [selected, setSelected] = useState(tabs[0] || 'tagging');
@@ -182,35 +531,43 @@ function SupervisorFeed() {
   }, []);
 
   useEffect(() => {
-    // Make sure selected is valid for current role
     if (!tabs.includes(selected)) {
       setSelected(tabs[0] || 'tagging');
     }
   }, [role, tabs, selected]);
 
   useEffect(() => {
-    initializeFeed();
+    initializeFeed(role);
     subscribeHelperRules();
-    if (user?.id) initialize(user.id);
-  }, [initialize, initializeFeed, subscribeHelperRules, user?.id]);
+    if (userId) initialize(userId);
+  }, [initialize, initializeFeed, subscribeHelperRules, userId, role]);
 
-  const canAccessStage = (step: string): boolean => {
+  const canAccessStage = useCallback((step: string): boolean => {
     if (!canStartStage(role, step)) return false;
     if (role === 'supervisor' || role === 'admin') return true;
-    return isHelperAllowedForStage(user?.phone, step, helperRules);
-  };
+    return isHelperAllowedForStage(userPhone, step, helperRules);
+  }, [role, userPhone, helperRules]);
 
-  const orderById = useMemo(() => {
-    const m = new Map<string, FeedOrder>();
-    for (const o of orders) m.set(o.id, o);
+  const getOrder = useCallback((id: string): FeedOrder | undefined => {
+    return orderByIdRecord?.[id];
+  }, [orderByIdRecord]);
+
+  // Precompute OrderUrgencyInfo once per [orders, nowMs] instead of per-card on every render
+  const urgencyByOrderId = useMemo(() => {
+    const m = new Map<string, OrderUrgencyInfo>();
+    for (const o of orders) {
+      m.set(o.id, computeOrderUrgency(o, nowMs));
+    }
     return m;
-  }, [orders]);
+  }, [orders, nowMs]);
+
+  const fallbackUrgency = useMemo(() => computeOrderUrgency(undefined, nowMs), [nowMs]);
 
   const claimableOrders = useMemo(() => {
     if (!canAccessStage('tagging')) return [];
     const claimed = new Set(processes.map(p => p.orderId));
     return orders.filter(o => o.status === 'pickup_completed' && !claimed.has(o.id));
-  }, [orders, processes, role, user?.phone, helperRules]);
+  }, [orders, processes, canAccessStage]);
 
   const bucketOf = (p: OpsProcess): string | null => {
     const cur = currentStep(p);
@@ -220,10 +577,10 @@ function SupervisorFeed() {
 
   const validProcesses = useMemo(() => {
     return processes.filter(p => {
-      const o = orderById.get(p.orderId);
+      const o = getOrder(p.orderId);
       return o?.status !== 'cancelled';
     });
-  }, [processes, orderById]);
+  }, [processes, getOrder]);
 
   const counts = useMemo(() => {
     const c: Record<string, { pending: number; mine: number; inProgressOther: number }> = {};
@@ -232,7 +589,7 @@ function SupervisorFeed() {
     for (const p of validProcesses) {
       const bucket = bucketOf(p);
       if (!bucket) continue;
-      if (myInProgress(p, user?.id || '')) {
+      if (myInProgress(p, userId)) {
         c[bucket].mine += 1;
       } else {
         const cur = currentStep(p);
@@ -250,12 +607,12 @@ function SupervisorFeed() {
     }
     c.tagging.pending += claimableOrders.length;
     return c;
-  }, [validProcesses, claimableOrders, role, user?.id, user?.phone, helperRules]);
+  }, [validProcesses, claimableOrders, userId, canAccessStage]);
 
-  const sortQueueByOps = (list: QueueItem[]): QueueItem[] =>
+  const sortQueueByOps = useCallback((list: QueueItem[]): QueueItem[] =>
     [...list].sort((a, b) =>
-      compareOrdersForOps(orderById.get(a.orderId), orderById.get(b.orderId), 'ops_fifo', nowMs)
-    );
+      compareOrdersForOps(getOrder(a.orderId), getOrder(b.orderId), 'ops_fifo', nowMs)
+    ), [getOrder, nowMs]);
 
   const pendingItems = useMemo<QueueItem[]>(() => {
     const items: QueueItem[] = [];
@@ -269,22 +626,22 @@ function SupervisorFeed() {
       const s = p.stages[cur];
       const isMachine = isMachineStep(cur);
       const isRunning = isMachine ? (!!s?.startedAt && !s?.completedAt) : (!!s?.assignee && !s?.completedAt);
-      if (isRunning || myInProgress(p, user?.id || '') || !canAccessStage(cur)) continue;
+      if (isRunning || myInProgress(p, userId) || !canAccessStage(cur)) continue;
       if (!stepQueue(p, cur)) continue;
       items.push({ key: p.id, orderId: p.orderId, process: p });
     }
     return sortQueueByOps(items);
-  }, [selected, validProcesses, claimableOrders, role, user?.id, user?.phone, helperRules, orderById, nowMs]);
+  }, [selected, validProcesses, claimableOrders, userId, canAccessStage, sortQueueByOps]);
 
   const myItems = useMemo<QueueItem[]>(() => {
     const items: QueueItem[] = [];
     for (const p of validProcesses) {
       if (bucketOf(p) !== selected) continue;
-      if (!myInProgress(p, user?.id || '')) continue;
+      if (!myInProgress(p, userId)) continue;
       items.push({ key: p.id, orderId: p.orderId, process: p });
     }
     return sortQueueByOps(items);
-  }, [selected, validProcesses, user?.id, orderById, nowMs]);
+  }, [selected, validProcesses, userId, sortQueueByOps]);
 
   const inProgressByOthers = useMemo<QueueItem[]>(() => {
     const items: QueueItem[] = [];
@@ -296,12 +653,12 @@ function SupervisorFeed() {
       const s = p.stages[cur];
       const isMachine = isMachineStep(cur);
       const isRunning = isMachine ? (!!s?.startedAt && !s?.completedAt) : (!!s?.assignee && !s?.completedAt);
-      if (isRunning && !myInProgress(p, user?.id || '')) {
+      if (isRunning && !myInProgress(p, userId)) {
         items.push({ key: p.id, orderId: p.orderId, process: p });
       }
     }
     return sortQueueByOps(items);
-  }, [selected, validProcesses, role, user?.id, orderById, nowMs]);
+  }, [selected, validProcesses, role, userId, sortQueueByOps]);
 
   const stageUrgencyCounts = useMemo(() => {
     const visible = role === 'helper' ? myItems : [...myItems, ...inProgressByOthers, ...pendingItems];
@@ -309,20 +666,20 @@ function SupervisorFeed() {
     let express = 0;
     let aging24h = 0;
     for (const item of visible) {
-      const urg = computeOrderUrgency(orderById.get(item.orderId), nowMs);
+      const urg = urgencyByOrderId.get(item.orderId) || fallbackUrgency;
       if (urg.isStalled48h || urg.isOverdue) critical += 1;
       if (urg.isExpress) express += 1;
       if (urg.isAging24h) aging24h += 1;
     }
     return { all: visible.length, critical, express, aging24h };
-  }, [role, myItems, inProgressByOthers, pendingItems, orderById, nowMs]);
+  }, [role, myItems, inProgressByOthers, pendingItems, urgencyByOrderId, fallbackUrgency]);
 
-  const matchesFilters = (item: QueueItem): boolean => {
-    const order = orderById.get(item.orderId);
+  const matchesFilters = useCallback((item: QueueItem): boolean => {
+    const order = getOrder(item.orderId);
     const p = item.process;
 
     if (urgencyFilter !== 'all') {
-      const urg = computeOrderUrgency(order, nowMs);
+      const urg = urgencyByOrderId.get(item.orderId) || fallbackUrgency;
       if (urgencyFilter === 'critical' && !(urg.isStalled48h || urg.isOverdue)) return false;
       if (urgencyFilter === 'express' && !urg.isExpress) return false;
       if (urgencyFilter === 'aging24h' && !urg.isAging24h) return false;
@@ -347,27 +704,12 @@ function SupervisorFeed() {
       p?.serviceLabel,
     ];
     return tokens.some(v => typeof v === 'string' && v.toLowerCase().includes(q));
-  };
+  }, [getOrder, urgencyFilter, urgencyByOrderId, fallbackUrgency, searchQuery]);
 
-  const filteredMyItems = useMemo(() => myItems.filter(matchesFilters), [myItems, searchQuery, urgencyFilter, orderById, nowMs]);
-  const filteredInProgress = useMemo(() => inProgressByOthers.filter(matchesFilters), [inProgressByOthers, searchQuery, urgencyFilter, orderById, nowMs]);
-  const filteredPending = useMemo(() => pendingItems.filter(matchesFilters), [pendingItems, searchQuery, urgencyFilter, orderById, nowMs]);
+  const filteredMyItems = useMemo(() => myItems.filter(matchesFilters), [myItems, matchesFilters]);
+  const filteredInProgress = useMemo(() => inProgressByOthers.filter(matchesFilters), [inProgressByOthers, matchesFilters]);
+  const filteredPending = useMemo(() => pendingItems.filter(matchesFilters), [pendingItems, matchesFilters]);
   const hasActiveFilter = searchQuery.trim().length > 0 || urgencyFilter !== 'all';
-
-  // Floating task state
-  const activeFloatingProcess = useMemo(() => {
-    return processes.find(p => {
-      const cur = currentStep(p);
-      return (cur === 'getting_washed' || cur === 'getting_dried') && myInProgress(p, user?.id || '');
-    });
-  }, [processes, user?.id]);
-
-  const handleFloatingComplete = async () => {
-    if (activeFloatingProcess) {
-      silenceActiveAlerts();
-      await completeStep(activeFloatingProcess.orderId);
-    }
-  };
 
   const [drainingQueues, setDrainingQueues] = useState(false);
   const hasUnassignedPending = useMemo(() => {
@@ -380,7 +722,7 @@ function SupervisorFeed() {
     });
   }, [pendingItems]);
 
-  const handleAutoDrain = async () => {
+  const handleAutoDrain = useCallback(async () => {
     if (drainingQueues) return;
     setDrainingQueues(true);
     try {
@@ -398,330 +740,136 @@ function SupervisorFeed() {
     } finally {
       setDrainingQueues(false);
     }
-  };
+  }, [drainingQueues, selected, drainWaitingOpsQueues]);
 
-  const handleItemPress = (item: QueueItem) => {
+  const handleItemPress = useCallback((item: QueueItem) => {
     navigation.navigate('OrderDetail', { orderId: item.orderId, processId: item.process?.id });
-  };
+  }, [navigation]);
 
-  const renderCard = (item: QueueItem) => {
-    const order = orderById.get(item.orderId);
-    const urgency = computeOrderUrgency(order, nowMs);
-    const p = item.process;
-    const cur = p ? currentStep(p) : null;
-    const curStage = p && cur ? stage(p, cur) : undefined;
-    const done = p ? isDone(p) : false;
-    const isMachine = cur ? isMachineStep(cur) : false;
-    const startMs = toEpochMs(curStage?.startedAt) ?? 0;
-    const isCycleDone = isMachine && !!curStage?.startedAt && startMs > 0 && (nowMs - startMs) >= 1_800_000; // >= 30 mins
+  const handleOpenAssignModal = useCallback((data: AssignModalState) => {
+    setAssignModalData(data);
+  }, []);
 
-    const isMine = p && myInProgress(p, user?.id || '');
-    const stepArr = p?.steps || [];
-    const currentIndex = cur ? stepArr.indexOf(cur) : (done ? stepArr.length : 0);
+  const sections = useMemo<ProcessSection[]>(() => {
+    const list: ProcessSection[] = [];
+    if (filteredMyItems.length > 0) {
+      list.push({
+        key: 'mine',
+        title: `My Assigned Tasks (${filteredMyItems.length})`,
+        data: filteredMyItems,
+      });
+    }
+    if (role !== 'helper' && filteredInProgress.length > 0) {
+      const title =
+        selected === 'getting_washed'
+          ? `🌀 In Washer (${inProgressByOthers.length}/${resources.washers} Active)`
+          : selected === 'getting_dried'
+          ? `💨 In Dryer (${inProgressByOthers.length}/${resources.dryers} Active)`
+          : `In Progress on Floor (${filteredInProgress.length})`;
+      list.push({
+        key: 'inProgress',
+        title,
+        data: filteredInProgress,
+      });
+    }
+    if (role !== 'helper' && filteredPending.length > 0) {
+      const title =
+        selected === 'getting_washed'
+          ? `🧺 Queued for Washer (${filteredPending.length} Waiting)`
+          : selected === 'getting_dried'
+          ? `🧺 Queued for Dryer (${filteredPending.length} Waiting)`
+          : `Pending Floor Work (${filteredPending.length})`;
+      list.push({
+        key: 'pending',
+        title,
+        data: filteredPending,
+      });
+    }
+    return list;
+  }, [filteredMyItems, filteredInProgress, filteredPending, role, selected, inProgressByOthers.length, resources.washers, resources.dryers]);
 
-    const serviceText = p?.serviceLabel || (order ? serviceSummary(order) : '');
-    const sToken = p?.tokenNumber || (p?.serviceType && order?.tokens?.[p.serviceType]) || order?.tokenNumber;
-    const loadTelemetry = getLoadTelemetry(order, p);
-
-    const stageEnteredMs = getStageEnteredMs(p, cur);
-    const stageDwellMs = stageEnteredMs !== null ? Math.max(0, nowMs - stageEnteredMs) : 0;
-    const showStageDwell = !!cur && !done && stageDwellMs >= 3_600_000;
-
-    const isCritical = urgency.isStalled48h || urgency.isOverdue;
-    const isExpressOnly = !isCritical && urgency.isExpress;
-    const isAgingOnly = !isCritical && !isExpressOnly && urgency.isAging24h;
-
-    const cardBorderClass = isCritical
-      ? 'border border-red-400 bg-white'
-      : isExpressOnly
-      ? 'border border-orange-400 bg-white'
-      : isAgingOnly
-      ? 'border border-amber-300 bg-white'
-      : 'border border-gray-200/80 bg-white';
-
-    const slaPillStyle = (() => {
-      if (isCritical) {
-        return {
-          wrap: 'bg-red-600 border border-red-700',
-          text: 'text-white',
-          label: urgency.isStalled48h ? '48h+ STALLED' : urgency.slaLabel,
-        };
-      }
-      if (urgency.remainingMs !== null && (urgency.isExpress || urgency.remainingMs <= 4 * 3_600_000)) {
-        return {
-          wrap: 'bg-amber-50 border border-amber-300',
-          text: 'text-amber-800',
-          label: urgency.slaLabel,
-        };
-      }
-      if (urgency.remainingMs !== null) {
-        return {
-          wrap: 'bg-emerald-50 border border-emerald-200',
-          text: 'text-emerald-700',
-          label: urgency.slaLabel,
-        };
-      }
-      return null;
-    })();
-
-    const targetSlotText = [order?.deliveryDate, order?.deliverySlot || order?.deliveryTime]
-      .filter(Boolean)
-      .join(' ')
-      .trim();
-
-    const pickupNote = (p as any)?.pickupNote || order?.pickupNote;
-
-    return (
-      <TouchableOpacity
-        key={item.key}
-        onPress={() => handleItemPress(item)}
-        className={`rounded-2xl mb-2.5 overflow-hidden ${cardBorderClass} shadow-xs active:opacity-90`}
-      >
-        {/* Slim Top Priority Banner */}
-        {isCritical ? (
-          <View className="bg-red-600 px-3 py-1 flex-row items-center justify-between">
-            <View className="flex-row items-center">
-              <AlertTriangle size={11} color="#ffffff" />
-              <Text className="text-white font-black text-[10px] uppercase tracking-wider ml-1">
-                {urgency.isStalled48h ? '48H+ STALLED — PRIORITIZE' : 'SLA OVERDUE — PRIORITIZE'}
-              </Text>
-            </View>
-            {urgency.isExpress && (
-              <Text className="text-red-100 font-extrabold text-[9px] uppercase">EXPRESS</Text>
-            )}
-          </View>
-        ) : isExpressOnly ? (
-          <View className="bg-orange-500 px-3 py-1 flex-row items-center justify-between">
-            <View className="flex-row items-center">
-              <Zap size={11} color="#ffffff" />
-              <Text className="text-white font-black text-[10px] uppercase tracking-wider ml-1">
-                EXPRESS 6–8H
-              </Text>
-            </View>
-            <Text className="text-orange-100 font-extrabold text-[9px] uppercase">PROCESS FIRST</Text>
-          </View>
-        ) : null}
-
-        <View className="p-3">
-          {/* Row 1: Order ID, Token, Service (once), Price */}
-          <View className="flex-row items-start justify-between gap-2">
-            <View className="flex-1 flex-row items-center flex-wrap gap-1">
-              <Text className="text-gray-900 font-extrabold text-sm" numberOfLines={1}>
-                #{order?.shortId?.toUpperCase() || item.orderId.substring(0, 6).toUpperCase()}
-                {p && p.siblingCount && p.siblingCount > 1
-                  ? `-${p.serviceType?.toUpperCase().substring(0, 2)}${p.loadCount && p.loadCount > 1 ? `-L${p.loadIndex || 1}` : ''}`
-                  : ''}
-              </Text>
-              {!!sToken && (
-                <View className="bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
-                  <Text className="text-amber-800 font-bold text-[11px]">T-{sToken}</Text>
-                </View>
-              )}
-              {!!serviceText && (
-                <View className="bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200">
-                  <Text className="text-blue-700 font-bold text-[11px]" numberOfLines={1}>{serviceText}</Text>
-                </View>
-              )}
-              {isCycleDone && (
-                <View className="bg-emerald-500 px-1.5 py-0.5 rounded flex-row items-center gap-0.5">
-                  <Check size={10} color="#ffffff" />
-                  <Text className="text-white font-extrabold text-[10px] uppercase">Ready</Text>
-                </View>
-              )}
-            </View>
-            <Text className="text-gray-900 font-extrabold text-sm shrink-0">
-              ₹{order ? orderTotal(order) : '—'}
-            </Text>
-          </View>
-
-          {/* Compact Workflow Progress */}
-          {p && (
-            <View className="mt-1.5">
-              <WorkflowSteps steps={stepArr} currentIndex={currentIndex} />
-            </View>
-          )}
-
-          {/* Row 2: Customer + Phone & Delivery SLA Pill */}
-          <View className="flex-row items-center justify-between gap-2 mt-2">
-            <View className="flex-1 min-w-0">
-              <Text className="text-gray-900 font-bold text-sm" numberOfLines={1}>
-                {order?.customerName || 'Unknown Customer'}
-              </Text>
-              {!!order?.customerPhone && (
-                <TouchableOpacity
-                  onPress={() => Linking.openURL(`tel:${order.customerPhone}`)}
-                  className="flex-row items-center self-start mt-0.5"
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                >
-                  <Phone size={11} color="#64748B" />
-                  <Text className="text-gray-500 text-[11px] ml-1">{order.customerPhone}</Text>
-                </TouchableOpacity>
-              )}
-            </View>
-
-            {slaPillStyle && (
-              <View className={`px-2 py-0.5 rounded-full shrink-0 ${slaPillStyle.wrap}`}>
-                <Text className={`font-extrabold text-[11px] ${slaPillStyle.text}`}>
-                  {slaPillStyle.label}
-                </Text>
-              </View>
-            )}
-          </View>
-
-          {/* Row 3: Turnaround, Load & Dwell Telemetry */}
-          <View className="flex-row items-center flex-wrap gap-1.5 mt-2">
-            {urgency.pickedUpMs !== null && (
-              <View className="flex-row items-center bg-gray-100 px-2 py-0.5 rounded-md">
-                <Clock size={10} color="#64748B" />
-                <Text className="text-gray-700 text-[11px] font-medium ml-1">
-                  Picked: {urgency.pickedUpShort} · {urgency.ageLabel}
-                </Text>
-              </View>
-            )}
-
-            {!!loadTelemetry && (
-              <View className="flex-row items-center bg-purple-50 border border-purple-200/80 px-2 py-0.5 rounded-md">
-                <Shirt size={10} color="#7e22ce" />
-                <Text className="text-purple-800 font-bold text-[11px] ml-1">{loadTelemetry}</Text>
-              </View>
-            )}
-
-            {showStageDwell && cur && (
-              <View className="flex-row items-center bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-md">
-                <Hourglass size={10} color="#b45309" />
-                <Text className="text-amber-800 font-semibold text-[11px] ml-1">
-                  In {stepLabel(cur)} · {formatCompactDuration(stageDwellMs)}
-                </Text>
-              </View>
-            )}
-
-            {!!targetSlotText && (
-              <View className="flex-row items-center bg-blue-50/80 border border-blue-200/60 px-2 py-0.5 rounded-md">
-                <MapPin size={10} color="#2563eb" />
-                <Text className="text-blue-800 font-semibold text-[11px] ml-1" numberOfLines={1}>
-                  {targetSlotText}
-                </Text>
-              </View>
-            )}
-          </View>
-
-          {Boolean(pickupNote) && (
-            <View className="bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 mt-1.5">
-              <Text className="text-amber-900 text-[11px]" numberOfLines={2}>
-                <Text className="font-bold">Note: </Text>{pickupNote}
-              </Text>
-            </View>
-          )}
-
-          {/* Row 4: Footer — Assignee/Machine Chips & Action CTA */}
-          <View className="flex-row items-center justify-between gap-2 mt-2.5 pt-2 border-t border-gray-100">
-            <View className="flex-1 flex-row items-center flex-wrap gap-1.5">
-              {curStage?.assignee ? (
-                <TouchableOpacity
-                  disabled={role !== 'supervisor' && role !== 'admin'}
-                  onPress={() => {
-                    if (p) {
-                      setAssignModalData({
-                        visible: true,
-                        processId: p.id,
-                        stepName: cur ? stepLabel(cur) : undefined,
-                        orderId: item.orderId,
-                        userId: order?.userId || '',
-                      });
-                    }
-                  }}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  className="flex-row items-center bg-[#994bff]/10 px-2 py-1 rounded-full border border-[#994bff]/25 active:opacity-70"
-                >
-                  <User size={11} color="#994bff" />
-                  <Text className="text-[#994bff] font-bold text-[11px] ml-1">
-                    {curStage.assigneeName ? (curStage.assigneeName.charAt(0).toUpperCase() + curStage.assigneeName.slice(1)) : 'Staff'}
-                    {(role === 'supervisor' || role === 'admin') ? ' · Reassign' : ''}
-                  </Text>
-                </TouchableOpacity>
-              ) : p ? (
-                <TouchableOpacity
-                  disabled={role !== 'supervisor' && role !== 'admin'}
-                  onPress={() => {
-                    setAssignModalData({
-                      visible: true,
-                      processId: p.id,
-                      stepName: cur ? stepLabel(cur) : undefined,
-                      orderId: item.orderId,
-                      userId: order?.userId || '',
-                    });
-                  }}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  className="flex-row items-center bg-slate-100 px-2 py-1 rounded-full border border-slate-200 active:opacity-70"
-                >
-                  <Clock size={11} color="#64748B" />
-                  <Text className="text-slate-600 font-bold text-[11px] ml-1">
-                    {isMachine ? 'Waiting Machine' : 'Unassigned'}{(role === 'supervisor' || role === 'admin') ? ' · Assign' : ''}
-                  </Text>
-                </TouchableOpacity>
-              ) : (
-                <TouchableOpacity
-                  disabled={role !== 'supervisor' && role !== 'admin'}
-                  onPress={() => {
-                    setAssignModalData({
-                      visible: true,
-                      processId: item.orderId,
-                      stepName: 'Tagging',
-                      orderId: item.orderId,
-                      userId: order?.userId || '',
-                    });
-                  }}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  className="flex-row items-center bg-purple-50 px-2 py-1 rounded-full border border-purple-200 active:opacity-70"
-                >
-                  <AlertTriangle size={11} color="#994bff" />
-                  <Text className="text-[#994bff] font-bold text-[11px] ml-1">
-                    New Inbound{(role === 'supervisor' || role === 'admin') ? ' · Assign' : ''}
-                  </Text>
-                </TouchableOpacity>
-              )}
-
-              {!!curStage?.machineName && (!isMachine || !!curStage?.startedAt) && (
-                <View className="flex-row items-center bg-teal-50 px-2 py-1 rounded-full border border-teal-200">
-                  <Text className="text-teal-700 font-bold text-[11px]">
-                    {curStage.machineName.includes('Washer') ? '🫧 ' : curStage.machineName.includes('Dryer') ? '💨 ' : '👔 '}
-                    {curStage.machineName}
-                  </Text>
-                </View>
-              )}
-            </View>
-
-            {/* Right Action / Live Clock */}
-            <View className="shrink-0">
-              {isCycleDone ? (
-                <TouchableOpacity
-                  onPress={() => handleItemPress(item)}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  className="bg-emerald-500 px-3 py-1.5 rounded-xl flex-row items-center gap-1 active:opacity-80 shadow-xs"
-                >
-                  <Check size={13} color="#ffffff" />
-                  <Text className="text-white font-extrabold text-xs">Unload</Text>
-                </TouchableOpacity>
-              ) : isMine && startMs > 0 ? (
-                <View className="bg-[#994bff]/10 border border-[#994bff]/20 px-2.5 py-1 rounded-xl flex-row items-center gap-1.5">
-                  <View className="w-2 h-2 rounded-full bg-red-500" />
-                  <LiveTimer startTimeMs={startMs} />
-                </View>
-              ) : !isMine && (cur === 'tagging' || !p) ? (
-                <TouchableOpacity
-                  onPress={() => handleItemPress(item)}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  className="bg-[#994bff] px-3 py-1.5 rounded-xl active:opacity-80"
-                >
-                  <Text className="text-white font-bold text-xs">Start Tagging</Text>
-                </TouchableOpacity>
-              ) : null}
-            </View>
-          </View>
+  const renderSectionHeader = useCallback(({ section }: { section: ProcessSection }) => {
+    if (section.key === 'mine') {
+      return (
+        <View style={maxContainerStyle} className="mt-1 mb-2.5 pl-1">
+          <Text className="text-[#994bff] font-black text-xs tracking-widest uppercase">
+            {section.title}
+          </Text>
         </View>
-      </TouchableOpacity>
+      );
+    }
+    if (section.key === 'inProgress') {
+      return (
+        <View style={maxContainerStyle} className="flex-row items-center justify-between mt-2 mb-2.5 px-1">
+          <Text className="text-emerald-600 font-black text-xs tracking-widest uppercase">
+            {section.title}
+          </Text>
+          {selected === 'getting_washed' && inProgressByOthers.length >= resources.washers && (
+            <View className="bg-amber-100 border border-amber-200 px-2 py-0.5 rounded">
+              <Text className="text-amber-800 font-bold text-[10px] uppercase">All Washers Full</Text>
+            </View>
+          )}
+          {selected === 'getting_dried' && inProgressByOthers.length >= resources.dryers && (
+            <View className="bg-amber-100 border border-amber-200 px-2 py-0.5 rounded">
+              <Text className="text-amber-800 font-bold text-[10px] uppercase">All Dryers Full</Text>
+            </View>
+          )}
+        </View>
+      );
+    }
+    return (
+      <View style={maxContainerStyle} className="flex-row items-center justify-between mt-2 mb-2.5 px-1">
+        <Text className="text-amber-600 font-black text-xs tracking-widest uppercase">
+          {section.title}
+        </Text>
+        {hasUnassignedPending && (role === 'supervisor' || role === 'admin') ? (
+          <TouchableOpacity
+            onPress={handleAutoDrain}
+            disabled={drainingQueues}
+            className="flex-row items-center bg-[#994bff]/10 border border-[#994bff]/30 px-3 py-1 rounded-full active:opacity-75"
+          >
+            {drainingQueues ? (
+              <ActivityIndicator size="small" color="#994bff" className="mr-1" />
+            ) : (
+              <Zap size={12} color="#994bff" className="mr-1" />
+            )}
+            <Text className="text-[#994bff] font-bold text-xs">
+              {drainingQueues ? 'Assigning…' : '⚡ Auto-Assign'}
+            </Text>
+          </TouchableOpacity>
+        ) : selected === 'getting_washed' ? (
+          <Text className="text-slate-400 text-xs font-semibold">
+            Staged in queue · starts when washer opens
+          </Text>
+        ) : selected === 'getting_dried' ? (
+          <Text className="text-slate-400 text-xs font-semibold">
+            Staged in queue · starts when dryer opens
+          </Text>
+        ) : null}
+      </View>
     );
-  };
+  }, [maxContainerStyle, selected, inProgressByOthers.length, resources.washers, resources.dryers, hasUnassignedPending, role, handleAutoDrain, drainingQueues]);
+
+  const renderSectionItem = useCallback(({ item }: { item: QueueItem }) => {
+    const order = getOrder(item.orderId);
+    const urgency = urgencyByOrderId.get(item.orderId) || fallbackUrgency;
+    return (
+      <View style={maxContainerStyle}>
+        <ProcessCard
+          item={item}
+          order={order}
+          urgency={urgency}
+          userId={userId}
+          role={role}
+          nowMs={nowMs}
+          onPress={handleItemPress}
+          onOpenAssign={handleOpenAssignModal}
+        />
+      </View>
+    );
+  }, [getOrder, urgencyByOrderId, fallbackUrgency, maxContainerStyle, userId, role, nowMs, handleItemPress, handleOpenAssignModal]);
+
+  const keyExtractor = useCallback((item: QueueItem) => item.key, []);
 
   if (isLoading && processes.length === 0) {
     return (
@@ -734,12 +882,6 @@ function SupervisorFeed() {
 
   const roleName = role === 'helper' ? 'Helper' : role === 'iron' ? 'Iron' : 'Supervisor';
   const headerTitle = role === 'supervisor' || role === 'admin' ? 'Floor Board' : 'My Floor Tasks';
-  const cardColClass = isDesktop ? 'w-1/3 px-1.5' : isTablet ? 'w-1/2 px-1.5' : 'w-full';
-  const gridRowClass = isDesktop || isTablet ? 'flex-row flex-wrap -mx-1.5' : '';
-  const totalFilteredCount =
-    role === 'helper'
-      ? filteredMyItems.length
-      : filteredMyItems.length + filteredInProgress.length + filteredPending.length;
 
   return (
     <SafeAreaView className="flex-1 bg-gray-50" edges={['top']}>
@@ -894,133 +1036,49 @@ function SupervisorFeed() {
         </View>
       </View>
 
-      {/* List */}
-      <ScrollView className="flex-1 px-4 pt-3.5" contentContainerStyle={{ paddingBottom: 170 }}>
-        <View style={maxContainerStyle}>
-          {filteredMyItems.length > 0 && (
-            <View className="mb-4">
-              <Text className="text-[#994bff] font-black text-xs mb-2.5 tracking-widest uppercase pl-1">
-                My Assigned Tasks ({filteredMyItems.length})
-              </Text>
-              <View className={gridRowClass}>
-                {filteredMyItems.map(item => (
-                  <View key={item.key} className={cardColClass}>
-                    {renderCard(item)}
-                  </View>
-                ))}
-              </View>
-            </View>
-          )}
-
-          {/* Section 1: Running in Machines (for getting_washed & getting_dried) or Hands-on In Progress */}
-          {role !== 'helper' && filteredInProgress.length > 0 && (
-            <View className="mb-4">
-              <View className="flex-row items-center justify-between mb-2.5 px-1">
-                <Text className="text-emerald-600 font-black text-xs tracking-widest uppercase">
-                  {selected === 'getting_washed'
-                    ? `🌀 In Washer (${inProgressByOthers.length}/${resources.washers} Active)`
-                    : selected === 'getting_dried'
-                    ? `💨 In Dryer (${inProgressByOthers.length}/${resources.dryers} Active)`
-                    : `In Progress on Floor (${filteredInProgress.length})`}
-                </Text>
-                {selected === 'getting_washed' && inProgressByOthers.length >= resources.washers && (
-                  <View className="bg-amber-100 border border-amber-200 px-2 py-0.5 rounded">
-                    <Text className="text-amber-800 font-bold text-[10px] uppercase">All Washers Full</Text>
-                  </View>
-                )}
-                {selected === 'getting_dried' && inProgressByOthers.length >= resources.dryers && (
-                  <View className="bg-amber-100 border border-amber-200 px-2 py-0.5 rounded">
-                    <Text className="text-amber-800 font-bold text-[10px] uppercase">All Dryers Full</Text>
-                  </View>
-                )}
-              </View>
-              <View className={gridRowClass}>
-                {filteredInProgress.map(item => (
-                  <View key={item.key} className={cardColClass}>
-                    {renderCard(item)}
-                  </View>
-                ))}
-              </View>
-            </View>
-          )}
-
-          {/* Section 2: Queued Outside Machines / Pending Work */}
-          {role !== 'helper' && filteredPending.length > 0 && (
-            <View className="mb-4">
-              <View className="flex-row items-center justify-between mb-2.5 px-1">
-                <Text className="text-amber-600 font-black text-xs tracking-widest uppercase">
-                  {selected === 'getting_washed'
-                    ? `🧺 Queued for Washer (${filteredPending.length} Waiting)`
-                    : selected === 'getting_dried'
-                    ? `🧺 Queued for Dryer (${filteredPending.length} Waiting)`
-                    : `Pending Floor Work (${filteredPending.length})`}
-                </Text>
-                {hasUnassignedPending && (role === 'supervisor' || role === 'admin') ? (
-                  <TouchableOpacity
-                    onPress={handleAutoDrain}
-                    disabled={drainingQueues}
-                    className="flex-row items-center bg-[#994bff]/10 border border-[#994bff]/30 px-3 py-1 rounded-full active:opacity-75"
-                  >
-                    {drainingQueues ? (
-                      <ActivityIndicator size="small" color="#994bff" className="mr-1" />
-                    ) : (
-                      <Zap size={12} color="#994bff" className="mr-1" />
-                    )}
-                    <Text className="text-[#994bff] font-bold text-xs">
-                      {drainingQueues ? 'Assigning…' : '⚡ Auto-Assign'}
-                    </Text>
-                  </TouchableOpacity>
-                ) : selected === 'getting_washed' ? (
-                  <Text className="text-slate-400 text-xs font-semibold">
-                    Staged in queue · starts when washer opens
-                  </Text>
-                ) : selected === 'getting_dried' ? (
-                  <Text className="text-slate-400 text-xs font-semibold">
-                    Staged in queue · starts when dryer opens
-                  </Text>
-                ) : null}
-              </View>
-              <View className={gridRowClass}>
-                {filteredPending.map(item => (
-                  <View key={item.key} className={cardColClass}>
-                    {renderCard(item)}
-                  </View>
-                ))}
-              </View>
-            </View>
-          )}
-
-          {totalFilteredCount === 0 && (
-            <View className="items-center justify-center mt-16 px-6 opacity-75">
-              <Inbox size={44} color="#94A3B8" />
-              <Text className="text-gray-500 text-base font-bold mt-3">
-                {hasActiveFilter ? 'No Matching Orders' : 'All Caught Up'}
-              </Text>
-              <Text className="text-gray-400 text-center mt-1.5 text-sm">
-                {hasActiveFilter
-                  ? 'Try adjusting your search or urgency filter.'
-                  : role === 'helper'
-                  ? 'You have no assigned tasks right now.'
-                  : `No orders waiting for ${tabLabel(selected)} right now.`}
-              </Text>
-              {hasActiveFilter && (
-                <TouchableOpacity
-                  onPress={() => {
-                    setSearchQuery('');
-                    setUrgencyFilter('all');
-                  }}
-                  className="mt-3 bg-[#994bff]/10 border border-[#994bff]/30 px-4 py-1.5 rounded-full"
-                >
-                  <Text className="text-[#994bff] font-bold text-xs">Clear Filters</Text>
-                </TouchableOpacity>
-              )}
-            </View>
-          )}
-        </View>
-      </ScrollView>
+      {/* Virtualized SectionList */}
+      <SectionList<QueueItem, ProcessSection>
+        sections={sections}
+        keyExtractor={keyExtractor}
+        renderItem={renderSectionItem}
+        renderSectionHeader={renderSectionHeader}
+        stickySectionHeadersEnabled={false}
+        initialNumToRender={8}
+        maxToRenderPerBatch={6}
+        windowSize={5}
+        removeClippedSubviews={false}
+        className="flex-1"
+        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 14, paddingBottom: 170 }}
+        ListEmptyComponent={
+          <View style={maxContainerStyle} className="items-center justify-center mt-16 px-6 opacity-75">
+            <Inbox size={44} color="#94A3B8" />
+            <Text className="text-gray-500 text-base font-bold mt-3">
+              {hasActiveFilter ? 'No Matching Orders' : 'All Caught Up'}
+            </Text>
+            <Text className="text-gray-400 text-center mt-1.5 text-sm">
+              {hasActiveFilter
+                ? 'Try adjusting your search or urgency filter.'
+                : role === 'helper'
+                ? 'You have no assigned tasks right now.'
+                : `No orders waiting for ${tabLabel(selected)} right now.`}
+            </Text>
+            {hasActiveFilter && (
+              <TouchableOpacity
+                onPress={() => {
+                  setSearchQuery('');
+                  setUrgencyFilter('all');
+                }}
+                className="mt-3 bg-[#994bff]/10 border border-[#994bff]/30 px-4 py-1.5 rounded-full"
+              >
+                <Text className="text-[#994bff] font-bold text-xs">Clear Filters</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        }
+      />
 
       {!!error && (
-        <View className="absolute top-32 left-4 right-4 bg-red-50 border border-red-200 rounded-xl p-3 shadow-sm z-40">
+        <View className="absolute top-32 left-4 right-4 bg-red-50 border border-red-200 rounded-xl p-3 z-40">
           <Text className="text-red-600 text-xs font-bold">{error}</Text>
         </View>
       )}
@@ -1032,7 +1090,7 @@ function SupervisorFeed() {
           processId={assignModalData.processId}
           stepName={assignModalData.stepName}
           onAssign={async (helperId) => {
-            const o = orderById.get(assignModalData.orderId);
+            const o = getOrder(assignModalData.orderId);
             const p = validProcesses.find(x => x.id === assignModalData.processId || x.orderId === assignModalData.orderId);
             if (p) {
               await useOpsProcessStore.getState().assignStepToHelper(
@@ -1068,30 +1126,30 @@ function SupervisorFeed() {
 }
 
 export function ProcessingScreen() {
-  const authRole = useAuthStore(s => s.activeRole) as AppRole;
-  const { processes, completeStep } = useOpsProcessStore();
-  const user = useAuthStore(s => s.user);
+  const processes = useOpsProcessStore(s => s.processes);
+  const completeStep = useOpsProcessStore(s => s.completeStep);
+  const userId = useAuthStore(s => s.user?.id || '');
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
 
   // Compute all active floating machine processes for this staff member
   const activeFloatingProcesses = useMemo(() => {
     return processes.filter(pr => {
       const cur = currentStep(pr);
-      return (cur === 'getting_washed' || cur === 'getting_dried') && myInProgress(pr, user?.id || '');
+      return (cur === 'getting_washed' || cur === 'getting_dried') && myInProgress(pr, userId);
     });
-  }, [processes, user?.id]);
+  }, [processes, userId]);
 
-  const handleFloatingComplete = async (targetOrderId?: string) => {
+  const handleFloatingComplete = useCallback(async (targetOrderId?: string) => {
     const targetId = targetOrderId || activeFloatingProcesses[0]?.orderId;
     if (targetId) {
       silenceActiveAlerts();
       await completeStep(targetId);
     }
-  };
+  }, [activeFloatingProcesses, completeStep]);
 
-  const handlePressCard = (orderId: string, processId?: string) => {
+  const handlePressCard = useCallback((orderId: string, processId?: string) => {
     navigation.navigate('OrderDetail', { orderId, processId });
-  };
+  }, [navigation]);
 
   return (
     <View className="flex-1">

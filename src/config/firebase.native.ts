@@ -39,7 +39,7 @@ const firebaseApp = getApps().length > 0 ? getApp() : null;
 // Export instances to match web API
 export const auth: any = getAuth();
 export const db: any = getFirestore();
-export const functions: any = getFunctions(undefined, 'us-central1');
+export const functions: any = getFunctions(undefined, 'asia-south1');
 export const storage: any = getStorage();
 
 // Export modular-style functions from Native SDK

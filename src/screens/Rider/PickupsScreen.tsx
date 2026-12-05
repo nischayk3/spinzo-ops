@@ -1,5 +1,5 @@
-import React, { useEffect, useState, useMemo } from 'react';
-import { View, Text, FlatList, ActivityIndicator, Modal, TextInput, TouchableOpacity, Alert, Platform, ScrollView } from 'react-native';
+import React, { useEffect, useState, useMemo, useCallback, useRef } from 'react';
+import { View, Text, FlatList, ActivityIndicator, Modal, TextInput, TouchableOpacity, Alert, ScrollView } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Bike, Clock, Package, ChevronRight } from 'lucide-react-native';
 import { useNavigation } from '@react-navigation/native';
@@ -22,11 +22,13 @@ const isPickupOrderLive = (status?: string): boolean =>
 
 export function PickupsScreen() {
   const navigation = useNavigation<any>();
-  const user = useAuthStore(state => state.user);
+  const userId = useAuthStore(state => state.user?.id);
+  const activeRole = useAuthStore(state => state.activeRole);
   const myTasks = useOpsStaffStore(s => s.myTasks);
   const myDeliveries = useOpsStaffStore(s => s.myDeliveries);
   const isLoading = useOpsStaffStore(s => s.isLoading);
   const initialize = useOpsStaffStore(s => s.initialize);
+  const applyOptimisticTaskPatch = useOpsStaffStore(s => s.applyOptimisticTaskPatch);
 
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [activeStoreTaskId, setActiveStoreTaskId] = useState<string | null>(null);
@@ -36,14 +38,12 @@ export function PickupsScreen() {
   const [editOrderId, setEditOrderId] = useState<string | null>(null);
   const [noteModalTask, setNoteModalTask] = useState<OpsTask | null>(null);
   const [noteText, setNoteText] = useState('');
-  const [savingNote, setSavingNote] = useState(false);
 
   useEffect(() => {
-    if (user?.id) {
-      initialize(user.id);
+    if (userId) {
+      initialize(userId, activeRole || 'rider');
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [userId, activeRole, initialize]);
 
   const pending = useMemo(() => {
     return myTasks.filter(t => {
@@ -257,49 +257,100 @@ export function PickupsScreen() {
 
   const editTask = editOrderId ? pending.find(t => t.orderId === editOrderId || t.id === editOrderId) : null;
 
-  if (isLoading && pending.length === 0) {
-    return (
-      <SafeAreaView className="flex-1 bg-bgDark items-center justify-center">
-        <ActivityIndicator size="large" color="#3B82F6" />
-        <Text className="text-textSecondary mt-4 font-bold">Loading pickups…</Text>
-      </SafeAreaView>
-    );
-  }
-
-  const handleToggleUrgent = async (t: OpsTask) => {
-    const currentUrgent = Boolean(t.isUrgent);
-    try {
-      await updatePickupMeta(t.orderId, {
-        isUrgent: !currentUrgent,
-        userId: t.userId,
-      });
-    } catch {
-      Alert.alert('Error', 'Failed to update urgent status');
+  const pendingByIdRef = useRef<Map<string, OpsTask>>(new Map());
+  pendingByIdRef.current = useMemo(() => {
+    const m = new Map<string, OpsTask>();
+    for (const t of pending) {
+      m.set(t.id, t);
+      if (t.orderId) m.set(t.orderId, t);
     }
-  };
+    return m;
+  }, [pending]);
 
-  const handleOpenNoteModal = (t: OpsTask) => {
+  const handleToggleUrgent = useCallback((taskId?: string) => {
+    if (!taskId) return;
+    const t = pendingByIdRef.current.get(taskId);
+    if (!t) return;
+    const nextUrgent = !Boolean(t.isUrgent);
+    // 0ms optimistic toggle — rolls back cleanly if server rejects
+    const rollback = applyOptimisticTaskPatch(t.orderId, { isUrgent: nextUrgent });
+    updatePickupMeta(t.orderId, {
+      isUrgent: nextUrgent,
+      userId: t.userId,
+    }).catch(() => {
+      rollback();
+      Alert.alert('Error', 'Failed to update urgent status');
+    });
+  }, [applyOptimisticTaskPatch]);
+
+  const handleOpenNoteModal = useCallback((taskId?: string) => {
+    if (!taskId) return;
+    const t = pendingByIdRef.current.get(taskId);
+    if (!t) return;
     setNoteModalTask(t);
     setNoteText(t.pickupNote || '');
-  };
+  }, []);
 
-  const handleSaveNote = async () => {
+  const handleSaveNote = useCallback(() => {
     if (!noteModalTask) return;
-    setSavingNote(true);
-    try {
-      await updatePickupMeta(noteModalTask.orderId, {
-        pickupNote: noteText.trim(),
-        userId: noteModalTask.userId,
-      });
-      setNoteModalTask(null);
-    } catch {
+    const target = noteModalTask;
+    const trimmed = noteText.trim();
+    // 0ms optimistic note update + immediate modal close
+    const rollback = applyOptimisticTaskPatch(target.orderId, { pickupNote: trimmed });
+    setNoteModalTask(null);
+    updatePickupMeta(target.orderId, {
+      pickupNote: trimmed,
+      userId: target.userId,
+    }).catch(() => {
+      rollback();
       Alert.alert('Error', 'Failed to save pickup note');
-    } finally {
-      setSavingNote(false);
-    }
-  };
+    });
+  }, [noteModalTask, noteText, applyOptimisticTaskPatch]);
 
-  const renderCard = (t: OpsTask, isInTransit?: boolean) => {
+  const openTaskPrimaryModal = useCallback((t: OpsTask) => {
+    if (t.status === 'in_transit_to_store') {
+      setOtp('');
+      setActiveStoreTaskId(t.id);
+    } else {
+      setOtp('');
+      const raw = t.tokens;
+      const existingTokens: Record<string, string> = raw ? { ...raw } : (t.tokenNumber ? { general: t.tokenNumber } : {});
+      for (const [k, v] of Object.entries(existingTokens)) {
+        if (typeof v === 'string' && v.includes(',')) {
+          v.split(',').map(p => p.trim()).filter(Boolean).forEach((tk, idx) => {
+            const lk = `${k}__L${idx + 1}`;
+            if (!existingTokens[lk]) existingTokens[lk] = tk;
+          });
+        }
+      }
+      setTokens(existingTokens);
+      setActiveTaskId(t.id);
+    }
+  }, []);
+
+  const handlePrimaryById = useCallback((taskId?: string) => {
+    if (!taskId) return;
+    const t = pendingByIdRef.current.get(taskId);
+    if (t) openTaskPrimaryModal(t);
+  }, [openTaskPrimaryModal]);
+
+  const handleEditById = useCallback((taskId?: string) => {
+    if (!taskId) return;
+    const t = pendingByIdRef.current.get(taskId);
+    if (t) setEditOrderId(t.orderId);
+  }, []);
+
+  const handleSelectRouteStop = useCallback((stop: SmartRouteStop) => {
+    if (stop.type === 'delivery') {
+      navigation.navigate('Deliveries');
+    } else {
+      const task = pendingByIdRef.current.get(stop.taskId) || pendingByIdRef.current.get(stop.orderId);
+      if (task) openTaskPrimaryModal(task);
+    }
+  }, [navigation, openTaskPrimaryModal]);
+
+  const renderItem = useCallback(({ item: t }: { item: OpsTask }) => {
+    const isInTransit = t.status === 'in_transit_to_store';
     const stop = stopMap.get(t.orderId || t.id);
     const pickupSlotText = pickupLabel(t) !== '—' ? pickupLabel(t) : undefined;
 
@@ -317,6 +368,7 @@ export function PickupsScreen() {
 
     return (
       <RiderTaskCard
+        taskId={t.id}
         type="pickup"
         orderNumber={safeShortId(t.orderId)}
         customerName={t.customerName}
@@ -345,36 +397,16 @@ export function PickupsScreen() {
         stopNumber={stop?.stopNumber}
         locality={locality}
         loadUnits={stop?.loadUnits}
-        onToggleUrgent={() => handleToggleUrgent(t)}
-        onEditPickupNote={() => handleOpenNoteModal(t)}
-        onPrimary={
-          isInTransit
-            ? () => { setOtp(''); setActiveStoreTaskId(t.id); }
-            : () => {
-                setOtp('');
-                const raw = t.tokens;
-                const existingTokens: Record<string, string> = raw ? { ...raw } : (t.tokenNumber ? { general: t.tokenNumber } : {});
-                for (const [k, v] of Object.entries(existingTokens)) {
-                  if (typeof v === 'string' && v.includes(',')) {
-                    v.split(',').map(p => p.trim()).filter(Boolean).forEach((tk, idx) => {
-                      const lk = `${k}__L${idx + 1}`;
-                      if (!existingTokens[lk]) existingTokens[lk] = tk;
-                    });
-                  }
-                }
-                setTokens(existingTokens);
-                setActiveTaskId(t.id);
-              }
-        }
+        onToggleUrgent={handleToggleUrgent}
+        onEditPickupNote={handleOpenNoteModal}
+        onPrimary={handlePrimaryById}
         primaryLabel={isInTransit ? 'Handover to Store' : 'Verify pickup OTP'}
-        onEdit={
-          !isInTransit
-            ? () => setEditOrderId(t.orderId)
-            : undefined
-        }
+        onEdit={!isInTransit ? handleEditById : undefined}
       />
     );
-  };
+  }, [stopMap, handleToggleUrgent, handleOpenNoteModal, handlePrimaryById, handleEditById]);
+
+  const keyExtractor = useCallback((item: OpsTask) => item.id, []);
 
   const [filterTab, setFilterTab] = useState<'route' | 'pickup' | 'in_bag'>('route');
 
@@ -395,6 +427,15 @@ export function PickupsScreen() {
     return routeSorted;
   }, [filterTab, actionable, inTransit, routeSorted]);
 
+  if (isLoading && pending.length === 0) {
+    return (
+      <SafeAreaView className="flex-1 bg-bgDark items-center justify-center">
+        <ActivityIndicator size="large" color="#3B82F6" />
+        <Text className="text-textSecondary mt-4 font-bold">Loading pickups…</Text>
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView className="flex-1 bg-slate-100">
       {/* Header */}
@@ -411,37 +452,10 @@ export function PickupsScreen() {
         </View>
       </View>
 
-      {/* Smart Route Mission Bar */}
+      {/* Smart Route Mission Bar (reuses precomputed smartRouteStops) */}
       <SmartRouteSheet
-        myTasks={myTasks}
-        myDeliveries={myDeliveries}
-        onSelectTask={(stop) => {
-          if (stop.type === 'delivery') {
-            navigation.navigate('Deliveries');
-          } else {
-            const task = pending.find(t => t.id === stop.taskId || t.orderId === stop.orderId);
-            if (task) {
-              if (task.status === 'in_transit_to_store') {
-                setOtp('');
-                setActiveStoreTaskId(task.id);
-              } else {
-                setOtp('');
-                const raw = task.tokens;
-                const existingTokens: Record<string, string> = raw ? { ...raw } : (task.tokenNumber ? { general: task.tokenNumber } : {});
-                for (const [k, v] of Object.entries(existingTokens)) {
-                  if (typeof v === 'string' && v.includes(',')) {
-                    v.split(',').map(p => p.trim()).filter(Boolean).forEach((tk, idx) => {
-                      const lk = `${k}__L${idx + 1}`;
-                      if (!existingTokens[lk]) existingTokens[lk] = tk;
-                    });
-                  }
-                }
-                setTokens(existingTokens);
-                setActiveTaskId(task.id);
-              }
-            }
-          }
-        }}
+        stops={smartRouteStops}
+        onSelectTask={handleSelectRouteStop}
       />
 
       {/* Active Deliveries Quick Switcher (Sleek notification strip) */}
@@ -516,16 +530,14 @@ export function PickupsScreen() {
 
       <FlatList
         data={currentList}
-        keyExtractor={(item) => item.id}
-        renderItem={({ item }) => (
-          <View key={item.id}>{renderCard(item, item.status === 'in_transit_to_store')}</View>
-        )}
+        keyExtractor={keyExtractor}
+        renderItem={renderItem}
         className="flex-1 px-4"
         contentContainerStyle={{ paddingBottom: 28 }}
         initialNumToRender={4}
         maxToRenderPerBatch={4}
         windowSize={5}
-        removeClippedSubviews={Platform.OS === 'android'}
+        removeClippedSubviews={false}
         ListEmptyComponent={
           <View className="items-center justify-center mt-20">
             <Bike size={36} color="#64748B" />
@@ -541,8 +553,9 @@ export function PickupsScreen() {
         }
       />
 
-      {/* Pickup OTP + Token Modal */}
-      <Modal visible={activeTaskId !== null} transparent animationType="slide" onRequestClose={() => setActiveTaskId(null)}>
+      {/* Pickup OTP + Token Modal (conditionally mounted) */}
+      {activeTaskId !== null && (
+      <Modal visible={true} transparent animationType="slide" onRequestClose={() => setActiveTaskId(null)}>
         <View className="flex-1 justify-center items-center bg-black/75 p-5">
           <View className="w-full max-h-[88%] bg-white rounded-3xl p-5 border-2 border-slate-300 shadow-2xl">
             {/* Header */}
@@ -634,9 +647,11 @@ export function PickupsScreen() {
           </View>
         </View>
       </Modal>
+      )}
 
-      {/* Store Handover Modal */}
-      <Modal visible={activeStoreTaskId !== null} transparent animationType="slide" onRequestClose={() => setActiveStoreTaskId(null)}>
+      {/* Store Handover Modal (conditionally mounted) */}
+      {activeStoreTaskId !== null && (
+      <Modal visible={true} transparent animationType="slide" onRequestClose={() => setActiveStoreTaskId(null)}>
         <View className="flex-1 justify-center items-center bg-black/75 p-6">
           <View className="w-full bg-white rounded-3xl p-5 border-2 border-slate-300 shadow-2xl">
             <Text className="text-slate-950 text-xl font-black mb-1">Store Handover</Text>
@@ -674,11 +689,15 @@ export function PickupsScreen() {
           </View>
         </View>
       </Modal>
+      )}
 
-      <EditOrderModal visible={editOrderId !== null} onClose={() => setEditOrderId(null)} order={editTask} />
+      {editOrderId !== null && (
+        <EditOrderModal visible={true} onClose={() => setEditOrderId(null)} order={editTask} />
+      )}
 
-      {/* Pickup Note Modal */}
-      <Modal visible={noteModalTask !== null} transparent animationType="fade" onRequestClose={() => setNoteModalTask(null)}>
+      {/* Pickup Note Modal (conditionally mounted) */}
+      {noteModalTask !== null && (
+      <Modal visible={true} transparent animationType="fade" onRequestClose={() => setNoteModalTask(null)}>
         <View className="flex-1 bg-black/75 items-center justify-center p-4">
           <View className="bg-white w-full max-w-sm rounded-3xl p-5 border-2 border-slate-300 shadow-2xl">
             <Text className="text-slate-950 font-black text-lg mb-1">Pickup Note</Text>
@@ -703,7 +722,6 @@ export function PickupsScreen() {
               </TouchableOpacity>
               <TouchableOpacity
                 onPress={handleSaveNote}
-                disabled={savingNote}
                 className="flex-1 bg-amber-500 active:bg-amber-600 rounded-2xl h-12 items-center justify-center shadow-md"
               >
                 <Text className="text-slate-950 font-black text-sm uppercase">Save Note</Text>
@@ -712,6 +730,7 @@ export function PickupsScreen() {
           </View>
         </View>
       </Modal>
+      )}
     </SafeAreaView>
   );
 }

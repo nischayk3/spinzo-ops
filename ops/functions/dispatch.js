@@ -1579,7 +1579,190 @@ function buildHindiVoicePrompt({ kind, step, phase, tokenNumber, tokensMap, isEx
   return spoken ? `टोकन ${spoken} का नया काम आया है` : 'नया काम आया है';
 }
 
+const GPS_OR_TIMESTAMP_ONLY_KEYS = new Set([
+  'riderLocation',
+  'updatedAt',
+  'riderHeading',
+  'riderSpeed',
+  'lastLocationAt',
+]);
+
+/**
+ * Returns true if the only fields that changed between `before` and `after`
+ * are rider GPS/location or timestamp fields (so order status/slot sync triggers
+ * can early-exit with zero Firestore reads).
+ */
+function isOrderUpdateGpsOrTimestampOnly(before, after) {
+  if (!before || !after || typeof before !== 'object' || typeof after !== 'object') return false;
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+  for (const k of keys) {
+    if (GPS_OR_TIMESTAMP_ONLY_KEYS.has(k)) continue;
+    const bv = before[k];
+    const av = after[k];
+    if (bv === av) continue;
+    // Compare Firestore Timestamp-like objects by millis when both expose toMillis()
+    if (
+      bv && av &&
+      typeof bv.toMillis === 'function' &&
+      typeof av.toMillis === 'function' &&
+      bv.toMillis() === av.toMillis()
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Strict idempotency classifier for `onOpsProcessUpdated` trigger.
+ * Fires ONLY when:
+ *   1) `status` changed (e.g. tagging -> getting_washed, packaging -> done), OR
+ *   2) The current stage transitioned `startedAt` or `completedAt` from falsy to truthy.
+ * Pure assignment/nudge/garment/chemical updates return `{ shouldAct: false }` so the trigger NEVER loops.
+ */
+function classifyOpsProcessUpdate(before, after) {
+  if (!before || !after) {
+    return { shouldAct: false, assignStage: null, previousAssignee: null, shouldDrain: false, reason: 'missing_doc' };
+  }
+
+  if (before.status !== after.status) {
+    const nextStage = after.status || null;
+    const nextStageData = nextStage && after.stages ? after.stages[nextStage] : null;
+    const shouldAssign = Boolean(
+      nextStage &&
+      nextStage !== 'done' &&
+      nextStage !== 'cancelled' &&
+      !nextStageData?.assignee &&
+      !nextStageData?.heldInQueue
+    );
+    const prevStageData = before.status && before.stages ? before.stages[before.status] : null;
+    return {
+      shouldAct: true,
+      assignStage: shouldAssign ? nextStage : null,
+      previousAssignee: prevStageData?.assignee || null,
+      shouldDrain: true,
+      reason: 'status_changed',
+    };
+  }
+
+  const cur = after.status;
+  if (cur && cur !== 'done' && cur !== 'cancelled') {
+    const bStage = before.stages && before.stages[cur];
+    const aStage = after.stages && after.stages[cur];
+    const startedTransition = !bStage?.startedAt && Boolean(aStage?.startedAt);
+    const completedTransition = !bStage?.completedAt && Boolean(aStage?.completedAt);
+    if (startedTransition || completedTransition) {
+      return {
+        shouldAct: true,
+        assignStage: null,
+        previousAssignee: null,
+        shouldDrain: true,
+        reason: startedTransition ? 'stage_started' : 'stage_completed',
+      };
+    }
+  }
+
+  return { shouldAct: false, assignStage: null, previousAssignee: null, shouldDrain: false, reason: 'no_relevant_transition' };
+}
+
+/**
+ * Check whether `users/{uid}/orders/{id}` still needs pickup rider fields written
+ * (prevents duplicate order writes & double customer-app v1 trigger fan-out).
+ */
+function needsPickupRiderOrderSync(orderData, riderId, riderName, riderPhone) {
+  if (!orderData || !riderId) return true;
+  const rName = riderName || '';
+  const rPhone = riderPhone || '';
+  const pr = orderData.pickupRider || {};
+  return !(
+    orderData.riderId === riderId &&
+    (orderData.riderName || '') === rName &&
+    (orderData.riderPhone || '') === rPhone &&
+    pr.id === riderId &&
+    (pr.name || '') === rName &&
+    (pr.phone || '') === rPhone
+  );
+}
+
+/**
+ * Check whether `users/{uid}/orders/{id}` still needs delivery rider fields written
+ * (prevents duplicate order writes & double customer-app v1 trigger fan-out).
+ */
+function needsDeliveryRiderOrderSync(orderData, riderId, riderName, riderPhone) {
+  if (!orderData || !riderId) return true;
+  const rName = riderName || '';
+  const rPhone = riderPhone || '';
+  const dr = orderData.deliveryRider || {};
+  return !(
+    orderData.deliveryRiderId === riderId &&
+    (orderData.deliveryRiderName || '') === rName &&
+    (orderData.deliveryRiderPhone || '') === rPhone &&
+    dr.id === riderId &&
+    (dr.name || '') === rName &&
+    (dr.phone || '') === rPhone
+  );
+}
+
+/** Extract Bearer JWT from an HTTP Authorization header, or null if absent/malformed. */
+function extractBearerToken(authHeader) {
+  if (typeof authHeader !== 'string') return null;
+  const match = authHeader.trim().match(/^Bearer\s+(\S+)$/i);
+  return match ? match[1] : null;
+}
+
+/**
+ * Authorize an admin or supervisor caller for privileged HTTP endpoints (`healOpsTasks`).
+ * Checks Auth Custom Claims, `config/opsStaff`, `config/adminPhones`, and `ops_staff/{uid}`.
+ */
+function isAuthorizedAdminOrSupervisor({ decodedToken, rosterPhones = {}, adminPhonesDoc = null, staffDocData = null } = {}) {
+  if (!decodedToken || typeof decodedToken !== 'object') return false;
+  if (decodedToken.role === 'admin' || decodedToken.role === 'supervisor' || decodedToken.admin === true) {
+    return true;
+  }
+  const phone = normalizePhone(decodedToken.phone_number || (staffDocData && staffDocData.phone));
+  if (phone && rosterPhones && typeof rosterPhones === 'object') {
+    const rosterRole = rosterPhones[phone];
+    if (rosterRole === 'admin' || rosterRole === 'supervisor') return true;
+  }
+  if (phone && adminPhonesDoc && typeof adminPhonesDoc === 'object') {
+    const checkList = (arr) => Array.isArray(arr) && arr.some((p) => normalizePhone(p) === phone);
+    const checkMap = (obj) =>
+      Boolean(obj && typeof obj === 'object' && !Array.isArray(obj) && Object.entries(obj).some(([k, v]) => Boolean(v) && normalizePhone(k) === phone));
+    if (
+      checkList(adminPhonesDoc.phones) ||
+      checkList(adminPhonesDoc.list) ||
+      checkMap(adminPhonesDoc.phones) ||
+      checkMap(adminPhonesDoc)
+    ) {
+      return true;
+    }
+  }
+  if (staffDocData && (staffDocData.role === 'admin' || staffDocData.role === 'supervisor')) {
+    return true;
+  }
+  return false;
+}
+
+/** Generate canonical bundle QR labels for packaging. */
+function generateBundleLabels(orderId, count) {
+  const n = Number(count);
+  if (!orderId || !Number.isInteger(n) || n < 1 || n > 500) return [];
+  const bundleLabels = [];
+  for (let seq = 1; seq <= n; seq++) {
+    bundleLabels.push({ seq, qr: `SPNZ_BDL:${orderId}:${seq}` });
+  }
+  return bundleLabels;
+}
+
 module.exports = {
+  isOrderUpdateGpsOrTimestampOnly,
+  classifyOpsProcessUpdate,
+  needsPickupRiderOrderSync,
+  needsDeliveryRiderOrderSync,
+  extractBearerToken,
+  isAuthorizedAdminOrSupervisor,
+  generateBundleLabels,
   isMachineNudgeDue,
   isMachineUnloadNudgeDue,
   isHandsOnStageNudgeDue,

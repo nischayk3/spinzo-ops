@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { useAuthStore } from '../store/authStore';
@@ -11,7 +11,6 @@ import { useHelperRulesStore } from '../store/helperRulesStore';
 import { LoginScreen } from '../screens/Auth/LoginScreen';
 import { NotInRosterScreen } from '../screens/Auth/NotInRosterScreen';
 import { PermissionsScreen } from '../screens/Auth/PermissionsScreen';
-import { IntakeScreen } from '../screens/Queue/IntakeScreen';
 import { FloorBoardScreen } from '../screens/Queue/FloorBoardScreen';
 import { PickupsScreen } from '../screens/Rider/PickupsScreen';
 import { DashboardScreen } from '../screens/Home/DashboardScreen';
@@ -30,7 +29,7 @@ import { GlobalAssignmentModal } from '../components/GlobalAssignmentModal';
 import { HelperAssignmentModal } from '../components/HelperAssignmentModal';
 import { StageNudgeModal } from '../components/StageNudgeModal';
 import { WasherReminderModal } from '../components/WasherReminderModal';
-import { Home, ClipboardList, Settings, Bike, WashingMachine, Inbox, Package } from 'lucide-react-native';
+import { Home, ClipboardList, Settings, Bike, WashingMachine, Package } from 'lucide-react-native';
 import { View, ActivityIndicator, Text, Platform, AppState } from 'react-native';
 import { SpinzoOverlay } from 'spinzo-overlay';
 import { acceptTask } from '../utils/opsPickup';
@@ -50,25 +49,65 @@ export type RootStackParamList = {
 const Stack = createNativeStackNavigator<RootStackParamList>();
 const Tab = createBottomTabNavigator();
 
-const ComingSoonScreen = () => (
-  <View style={{ flex: 1, backgroundColor: '#fff', justifyContent: 'center', alignItems: 'center' }}>
-    <Text style={{ color: '#64748B', fontSize: 16 }}>Coming Soon</Text>
-  </View>
-);
+// Isolated bridge components so RootNavigator never subscribes to orders, processes, or myTasks
+const LifecycleNotificationsBridge = React.memo(function LifecycleNotificationsBridge() {
+  useLifecycleNotifications();
+  return null;
+});
+
+const RiderLocationBridge = React.memo(function RiderLocationBridge() {
+  useRiderLocationSync();
+  return null;
+});
+
+// Stable screen component reference for Dashboard tab (avoids inline render function remounts)
+const HomeTabScreen = () => {
+  const activeRole = useAuthStore(state => state.activeRole);
+  return activeRole === 'supervisor' ? <SupervisorDashboardScreen /> : <DashboardScreen />;
+};
+
+// Coordinates helper alert modals so two Android <Modal visible={true}> dialogs never stack
+const GlobalHelperAlertHost = React.memo(function GlobalHelperAlertHost() {
+  const [washerReminderActive, setWasherReminderActive] = useState(false);
+  const [stageNudgeActive, setStageNudgeActive] = useState(false);
+
+  return (
+    <>
+      <WasherReminderModal onActiveChange={setWasherReminderActive} />
+      <StageNudgeModal
+        suppressed={washerReminderActive}
+        onActiveChange={setStageNudgeActive}
+      />
+      <HelperAssignmentModal suppressed={washerReminderActive || stageNudgeActive} />
+    </>
+  );
+});
 
 const AppTabs = () => {
   const activeRole = useAuthStore(state => state.activeRole);
-  const pendingPickupsCount = useOpsStaffStore(
-    state => state.myTasks.filter(t => t.status === 'pending' || t.status === 'assigned' || t.status === 'in_transit_to_store').length
-  );
-  const activeDeliveriesCount = useOpsStaffStore(
-    state => state.myDeliveries.filter(d => d.status === 'out_for_delivery' || d.status === 'assigned').length
-  );
+  const isRider = activeRole === 'rider';
+  const pendingPickupsCount = useOpsStaffStore(state => {
+    if (!isRider) return 0;
+    let count = 0;
+    for (const t of state.myTasks) {
+      if (t.status === 'pending' || t.status === 'assigned' || t.status === 'in_transit_to_store') count++;
+    }
+    return count;
+  });
+  const activeDeliveriesCount = useOpsStaffStore(state => {
+    if (!isRider) return 0;
+    let count = 0;
+    for (const d of state.myDeliveries) {
+      if (d.status === 'out_for_delivery' || d.status === 'assigned') count++;
+    }
+    return count;
+  });
 
   return (
     <Tab.Navigator
       screenOptions={{
         headerShown: false,
+        freezeOnBlur: true,
         tabBarStyle: {
           backgroundColor: '#fff',
           borderTopColor: '#f1f5f9',
@@ -82,72 +121,70 @@ const AppTabs = () => {
     >
       <Tab.Screen
         name="Dashboard"
+        component={HomeTabScreen}
         options={{ tabBarLabel: 'Home', tabBarIcon: ({ color }) => <Home color={color} size={24} /> }}
-      >
-        {() => activeRole === 'supervisor' ? <SupervisorDashboardScreen /> : <DashboardScreen />}
-      </Tab.Screen>
+      />
 
       {(activeRole === 'helper' || activeRole === 'iron' || activeRole === 'supervisor') && (
         <Tab.Screen
           name="Floor"
+          component={ProcessingScreen}
           options={{ tabBarIcon: ({ color }) => <WashingMachine color={color} size={24} /> }}
-        >
-          {() => <ProcessingScreen />}
-        </Tab.Screen>
+        />
       )}
 
       {activeRole === 'supervisor' && (
         <Tab.Screen
           name="Orders"
+          component={FloorBoardScreen}
           options={{ tabBarIcon: ({ color }) => <ClipboardList color={color} size={24} /> }}
-        >
-          {() => <FloorBoardScreen />}
-        </Tab.Screen>
+        />
       )}
 
       {activeRole === 'rider' && (
         <Tab.Screen
           name="Pickups"
+          component={PickupsScreen}
           options={{
             tabBarIcon: ({ color }) => <Bike color={color} size={24} />,
             tabBarBadge: pendingPickupsCount > 0 ? pendingPickupsCount : undefined,
           }}
-        >
-          {() => <PickupsScreen />}
-        </Tab.Screen>
+        />
       )}
 
       {activeRole === 'rider' && (
         <Tab.Screen
           name="Deliveries"
+          component={DeliveriesScreen}
           options={{
             tabBarIcon: ({ color }) => <Package color={color} size={24} />,
             tabBarBadge: activeDeliveriesCount > 0 ? activeDeliveriesCount : undefined,
           }}
-        >
-          {() => <DeliveriesScreen />}
-        </Tab.Screen>
+        />
       )}
 
       <Tab.Screen
         name="Settings"
+        component={SettingsScreen}
         options={{ tabBarIcon: ({ color }) => <Settings color={color} size={24} /> }}
-      >
-        {() => <SettingsScreen />}
-      </Tab.Screen>
+      />
     </Tab.Navigator>
   );
 };
 
 export function RootNavigator() {
-  const { isLoggedIn, activeRole, authInitialized, initializeAuth, user } = useAuthStore();
-  const [hasGrantedPermissions, setHasGrantedPermissions] = React.useState(false);
-  const [permissionsLoaded, setPermissionsLoaded] = React.useState(false);
-  useLifecycleNotifications();
-  useRiderLocationSync();
+  const isLoggedIn = useAuthStore(s => s.isLoggedIn);
+  const activeRole = useAuthStore(s => s.activeRole);
+  const authInitialized = useAuthStore(s => s.authInitialized);
+  const initializeAuth = useAuthStore(s => s.initializeAuth);
+  const uid = useAuthStore(s => s.user?.id);
+  const staffRole = useOpsStaffStore(s => s.staffDoc?.role);
+  const [hasGrantedPermissions, setHasGrantedPermissions] = useState(false);
+  const [permissionsLoaded, setPermissionsLoaded] = useState(false);
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Check permissions: On Android, verify both stored setup and actual OS overlay permission
-  const checkPermissionsStatus = React.useCallback(async () => {
+  const checkPermissionsStatus = useCallback(async () => {
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         const v = window.localStorage.getItem('ops_permissions_granted');
@@ -170,17 +207,27 @@ export function RootNavigator() {
 
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
-        checkPermissionsStatus();
-        const currentUid = useAuthStore.getState().user?.id;
-        if (currentUid) {
-          void syncFCMToken(currentUid);
-        }
+        if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+        // Defer non-critical resume IPC/network sync by ~300ms so unlocking Android never blocks first frame
+        resumeTimerRef.current = setTimeout(() => {
+          checkPermissionsStatus();
+          const currentUid = useAuthStore.getState().user?.id;
+          if (currentUid) {
+            void syncFCMToken(currentUid);
+          }
+        }, 300);
       }
     });
-    return () => sub.remove();
+    return () => {
+      sub.remove();
+      if (resumeTimerRef.current) {
+        clearTimeout(resumeTimerRef.current);
+        resumeTimerRef.current = null;
+      }
+    };
   }, [checkPermissionsStatus]);
 
-  const handlePermissionsComplete = () => {
+  const handlePermissionsComplete = useCallback(() => {
     setHasGrantedPermissions(true);
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
@@ -190,7 +237,7 @@ export function RootNavigator() {
           m.default.setItem('ops_permissions_granted', '1'));
       }
     } catch { /* non-fatal */ }
-  };
+  }, []);
 
   useEffect(() => {
     initializeAuth();
@@ -253,34 +300,34 @@ export function RootNavigator() {
 
   // Initialize live listeners for all authenticated ops staff so
   // task announcements + shift state + GlobalAssignmentModal work.
-  const uid = user?.id;
-  const staffDoc = useOpsStaffStore(s => s.staffDoc);
-  const effectiveRole = activeRole || staffDoc?.role;
+  const effectiveRole = activeRole || staffRole;
 
   useEffect(() => {
-    const role = activeRole || staffDoc?.role;
+    const role = activeRole || staffRole;
     if (uid && role) {
-      useOpsStaffStore.getState().initialize(uid);
-      useStoreResourcesStore.getState().initialize();
+      useOpsStaffStore.getState().initialize(uid, role);
+      if (role !== 'rider') {
+        useStoreResourcesStore.getState().initialize();
+      }
       if (role === 'helper' || role === 'iron') {
-        useOrderFeedStore.getState().initialize();
+        useOrderFeedStore.getState().initialize(role);
         useOpsProcessStore.getState().initialize(uid);
         useStaffRosterStore.getState().initialize();
         useHelperRulesStore.getState().subscribe();
       }
       if (role === 'supervisor' || role === 'admin') {
-        useOrderFeedStore.getState().initialize();
+        useOrderFeedStore.getState().initialize(role);
         useStaffRosterStore.getState().initialize();
         useOpsProcessStore.getState().initialize(uid || '');
         useHelperRulesStore.getState().subscribe();
       }
     }
-  }, [uid, activeRole, staffDoc?.role]);
+  }, [uid, activeRole, staffRole]);
 
   // Dynamic shift hours (6 AM – 1 AM+): staff stay logged in until they explicitly clock out / log out.
 
   // Loading safety escape: never keep staff stuck on black screen if network hangs
-  const [initTimeoutPassed, setInitTimeoutPassed] = React.useState(false);
+  const [initTimeoutPassed, setInitTimeoutPassed] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setInitTimeoutPassed(true), 3500);
     return () => clearTimeout(timer);
@@ -296,8 +343,10 @@ export function RootNavigator() {
 
   return (
     <>
+      {isLoggedIn && <LifecycleNotificationsBridge />}
+      {isLoggedIn && effectiveRole === 'rider' && <RiderLocationBridge />}
       {isLoggedIn && hasGrantedPermissions && <OverlayPermissionBanner />}
-      <Stack.Navigator screenOptions={{ headerShown: false }}>
+      <Stack.Navigator screenOptions={{ headerShown: false, freezeOnBlur: true }}>
         {!isLoggedIn ? (
           <Stack.Screen name="Login" component={LoginScreen} />
         ) : !activeRole ? (
@@ -332,9 +381,7 @@ export function RootNavigator() {
         />
       </Stack.Navigator>
       {isLoggedIn && effectiveRole === 'rider' && <GlobalAssignmentModal />}
-      {isLoggedIn && (effectiveRole === 'helper' || effectiveRole === 'iron') && <HelperAssignmentModal />}
-      {isLoggedIn && (effectiveRole === 'helper' || effectiveRole === 'iron') && <StageNudgeModal />}
-      {isLoggedIn && (effectiveRole === 'helper' || effectiveRole === 'iron') && <WasherReminderModal />}
+      {isLoggedIn && (effectiveRole === 'helper' || effectiveRole === 'iron') && <GlobalHelperAlertHost />}
     </>
   );
 }

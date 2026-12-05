@@ -233,7 +233,7 @@ export function QRScanner({
         {/* Center Scanner reticle */}
         <View className="items-center justify-center">
           <View 
-            className={`w-60 h-60 rounded-3xl items-center justify-center relative transition-all ${
+            className={`w-60 h-60 rounded-3xl items-center justify-center relative ${
               flashActive 
                 ? 'border-4 border-green-400 bg-green-500/20 shadow-2xl' 
                 : 'border-2 border-primary/80 bg-transparent'

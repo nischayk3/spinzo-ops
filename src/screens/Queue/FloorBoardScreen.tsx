@@ -35,7 +35,12 @@ const FILTER_TABS = ['All', 'Action Required', 'Processing', 'Ready', 'Out for D
 type QuickUrgencyFilter = 'none' | 'delayed' | 'express' | 'aging24h';
 
 export function FloorBoardScreen() {
-  const { orders, isLoading, initialize } = useOrderFeedStore();
+  const orders = useOrderFeedStore(s => s.orders);
+  const historicalOrders = useOrderFeedStore(s => s.historicalOrders);
+  const isLoading = useOrderFeedStore(s => s.isLoading);
+  const historicalLoading = useOrderFeedStore(s => s.historicalLoading);
+  const initialize = useOrderFeedStore(s => s.initialize);
+  const fetchRecentCompletedOrders = useOrderFeedStore(s => s.fetchRecentCompletedOrders);
   const roster = useStaffRosterStore(s => s.roster);
   const processes = useOpsProcessStore(s => s.processes);
   const user = useAuthStore(s => s.user);
@@ -45,6 +50,9 @@ export function FloorBoardScreen() {
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [historyLimit, setHistoryLimit] = useState(60);
+  const [historyRequestedLimit, setHistoryRequestedLimit] = useState(0);
+  const [hasMoreHistory, setHasMoreHistory] = useState(true);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearch(searchQuery), 250);
@@ -72,6 +80,38 @@ export function FloorBoardScreen() {
   useEffect(() => {
     initialize();
   }, [initialize]);
+
+  // Lazy-load recent completed/cancelled orders only when viewing history tabs or searching
+  const needsHistory =
+    activeTab === 'Delivered' ||
+    activeTab === 'Cancelled' ||
+    debouncedSearch.trim().length > 0;
+
+  useEffect(() => {
+    if (!needsHistory) return;
+    if (historyRequestedLimit >= historyLimit) return;
+    let cancelled = false;
+    setHistoryRequestedLimit(historyLimit);
+    fetchRecentCompletedOrders(historyLimit)
+      .then((fetched) => {
+        if (!cancelled && Array.isArray(fetched)) {
+          setHasMoreHistory(fetched.length >= historyLimit);
+        }
+      })
+      .catch((err) => {
+        console.warn('[FloorBoard] fetchRecentCompletedOrders failed:', err);
+      });
+    return () => { cancelled = true; };
+  }, [needsHistory, historyLimit, historyRequestedLimit, fetchRecentCompletedOrders]);
+
+  // Merge live active orders + session-cached historical orders (deduped by id, live wins)
+  const mergedOrders = useMemo(() => {
+    if (historicalOrders.length === 0) return orders;
+    const map = new Map<string, FeedOrder>();
+    for (const o of historicalOrders) map.set(o.id, o);
+    for (const o of orders) map.set(o.id, o);
+    return Array.from(map.values());
+  }, [orders, historicalOrders]);
 
   // Group all ops_process docs by parent orderId for O(1) multi-load & damage lookup
   const processesByOrderId = useMemo(() => {
@@ -170,14 +210,14 @@ export function FloorBoardScreen() {
 
   // Last / most recent delivered order for quick access
   const lastDeliveredOrder = useMemo(() => {
-    const delivered = orders.filter(o => o.status === 'delivered');
+    const delivered = mergedOrders.filter(o => o.status === 'delivered');
     if (delivered.length === 0) return null;
     return [...delivered].sort((a, b) => {
       const tA = parseTimeMs(a.deliveredAt || (a as any).deliveryCompletedAt || a.updatedAt || a.createdAt);
       const tB = parseTimeMs(b.deliveredAt || (b as any).deliveryCompletedAt || b.updatedAt || b.createdAt);
       return tB - tA;
     })[0];
-  }, [orders]);
+  }, [mergedOrders]);
 
   // Precompute urgency telemetry for all active (non-delivered, non-cancelled) orders
   const urgencyByOrderId = useMemo(() => {
@@ -203,9 +243,14 @@ export function FloorBoardScreen() {
     return { delayed, express, aging24h };
   }, [urgencyByOrderId]);
 
-  // Derived filtered orders
+  // Derived filtered orders (active tabs read strictly live orders unless searching)
   const filteredOrders = useMemo(() => {
-    let result = orders;
+    const useMerged =
+      activeTab === 'Delivered' ||
+      activeTab === 'Cancelled' ||
+      activeTab === 'All' ||
+      debouncedSearch.trim().length > 0;
+    let result = useMerged ? mergedOrders : orders;
 
     // Exclude cancelled. In All view, include active orders plus recent delivered orders from today
     if (!debouncedSearch.trim() && activeTab !== 'Delivered' && activeTab !== 'Cancelled') {
@@ -291,7 +336,7 @@ export function FloorBoardScreen() {
     }
 
     return result;
-  }, [orders, debouncedSearch, activeTab, urgentOnly, quickFilter, urgencyByOrderId, nowMs]);
+  }, [orders, mergedOrders, debouncedSearch, activeTab, urgentOnly, quickFilter, urgencyByOrderId, nowMs]);
 
   if (isLoading && orders.length === 0) {
     return (
@@ -459,6 +504,14 @@ export function FloorBoardScreen() {
           </TouchableOpacity>
         )}
 
+        {/* Subtle loading indicator while fetching completed/cancelled history */}
+        {needsHistory && historicalLoading && (
+          <View className="mx-6 mb-2.5 px-3 py-2 bg-purple-50 border border-purple-200 rounded-xl flex-row items-center justify-center gap-2">
+            <ActivityIndicator size="small" color="#994bff" />
+            <Text className="text-purple-800 font-bold text-xs">Loading completed orders…</Text>
+          </View>
+        )}
+
         {/* Orders List / 2-Column Desktop Grid */}
         <FlatList
           key={isDesktop ? 'desktop-grid' : 'mobile-list'}
@@ -469,9 +522,38 @@ export function FloorBoardScreen() {
           contentContainerStyle={{ paddingBottom: 32 }}
           ListEmptyComponent={
             <View className="items-center justify-center py-20">
-              <PackageOpen size={48} color="#cbd5e1" />
-              <Text className="text-gray-400 font-medium mt-4">No orders found.</Text>
+              {needsHistory && historicalLoading ? (
+                <>
+                  <ActivityIndicator size="large" color="#994bff" />
+                  <Text className="text-gray-400 font-medium mt-4">Loading completed orders…</Text>
+                </>
+              ) : (
+                <>
+                  <PackageOpen size={48} color="#cbd5e1" />
+                  <Text className="text-gray-400 font-medium mt-4">No orders found.</Text>
+                </>
+              )}
             </View>
+          }
+          ListFooterComponent={
+            needsHistory && historyRequestedLimit > 0 && hasMoreHistory ? (
+              <View className="py-4 items-center">
+                <TouchableOpacity
+                  onPress={() => setHistoryLimit(prev => prev + 60)}
+                  disabled={historicalLoading}
+                  className={`px-5 py-2.5 rounded-full border flex-row items-center gap-2 ${
+                    historicalLoading
+                      ? 'bg-gray-100 border-gray-200'
+                      : 'bg-white border-purple-300 active:bg-purple-50'
+                  }`}
+                >
+                  {historicalLoading && <ActivityIndicator size="small" color="#994bff" />}
+                  <Text className="text-purple-700 font-extrabold text-xs">
+                    {historicalLoading ? 'Loading more…' : 'Load More Completed Orders (+60)'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ) : null
           }
           renderItem={({ item }) => {
             const statusColor =

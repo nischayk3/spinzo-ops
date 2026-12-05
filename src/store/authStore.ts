@@ -215,6 +215,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       useStaffRosterStore.getState().reset();
       const { useStoreResourcesStore } = await import('./storeResourcesStore');
       useStoreResourcesStore.getState().reset();
+      const { useAttendanceStore } = await import('./attendanceStore');
+      useAttendanceStore.getState().reset();
       useHelperRulesStore.getState().unsubscribe();
       stopAlarm();
       if (Platform.OS === 'android') {

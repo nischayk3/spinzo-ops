@@ -235,11 +235,15 @@ export async function cancelStageNudgeTimer(processId: string, step?: string): P
   try {
     const phases = ['accepted', 'started', 'hands_on'];
     const steps = step ? [step] : ['getting_washed', 'getting_dried', 'tagging', 'packaging'];
+    const cancellations: Promise<void>[] = [];
     for (const s of steps) {
       for (const p of phases) {
-        await Notifications.cancelScheduledNotificationAsync(`nudge_${processId}_${s}_${p}`).catch(() => {});
+        cancellations.push(
+          Notifications.cancelScheduledNotificationAsync(`nudge_${processId}_${s}_${p}`).catch(() => {})
+        );
       }
     }
+    await Promise.all(cancellations);
   } catch {
     // non-fatal
   }
@@ -251,8 +255,10 @@ export async function cancelStageNudgeTimer(processId: string, step?: string): P
  */
 export async function cancelAllStageNudgeTimers(): Promise<void> {
   try {
-    await Notifications.cancelAllScheduledNotificationsAsync().catch(() => {});
-    await Notifications.dismissAllNotificationsAsync().catch(() => {});
+    await Promise.all([
+      Notifications.cancelAllScheduledNotificationsAsync().catch(() => {}),
+      Notifications.dismissAllNotificationsAsync().catch(() => {}),
+    ]);
   } catch {
     // non-fatal
   }

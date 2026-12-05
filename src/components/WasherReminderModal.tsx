@@ -1,10 +1,10 @@
-import React, { useEffect, useState, useRef } from 'react';
-import { View, Text, Modal, TouchableOpacity, ActivityIndicator, Platform, AppState } from 'react-native';
-import { Sparkles, CheckCircle2, X, Clock, Droplets, RefreshCw } from 'lucide-react-native';
+import React, { useEffect, useRef } from 'react';
+import { View, Text, Modal, TouchableOpacity, Alert, Platform, AppState } from 'react-native';
+import { Sparkles, CheckCircle2, X, Droplets } from 'lucide-react-native';
 import { useWasherReminderStore } from '../store/washerReminderStore';
 import { useOpsProcessStore } from '../store/opsProcessStore';
 import { useOrderFeedStore } from '../store/orderFeedStore';
-import { startVoiceAlertLoop, stopAlarm } from '../utils/alerts';
+import { startVoiceAlertLoop, stopAlarm, isAlertActive } from '../utils/alerts';
 import { buildHindiVoicePrompt, extractCleanTokenNumber } from '../utils/voiceScripts';
 import { triggerStageNudgeNotification, clearAssignmentNotifications } from '../utils/systemNotifications';
 import { SpinzoOverlay } from 'spinzo-overlay';
@@ -12,28 +12,46 @@ import { SpinzoOverlay } from 'spinzo-overlay';
 import { useAuthStore } from '../store/authStore';
 import { useOpsStaffStore } from '../store/opsStaffStore';
 
-export function WasherReminderModal() {
+interface WasherReminderModalProps {
+  onActiveChange?: (active: boolean) => void;
+}
+
+export function WasherReminderModal({ onActiveChange }: WasherReminderModalProps = {}) {
   const activeRole = useAuthStore(s => s.activeRole);
-  const staffDoc = useOpsStaffStore(s => s.staffDoc);
-  const { activeReminder, dismissReminder, snoozeReminder } = useWasherReminderStore();
-  const { processes, markChemicalAdded, completeStep } = useOpsProcessStore();
-  const orders = useOrderFeedStore(s => s.orders);
-  const [busy, setBusy] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const isAvailableForReminders = useOpsStaffStore(s =>
+    s.staffDoc?.onShift === true &&
+    !s.staffDoc?.onBreak &&
+    s.staffDoc?.attendanceStatus !== 'lunch' &&
+    s.staffDoc?.attendanceStatus !== 'short_break'
+  );
+  const activeReminder = useWasherReminderStore(s => s.activeReminder);
+  const snoozeReminder = useWasherReminderStore(s => s.snoozeReminder);
+  const markChemicalAdded = useOpsProcessStore(s => s.markChemicalAdded);
+  const completeStep = useOpsProcessStore(s => s.completeStep);
   const wasAlertingRef = useRef(false);
   const lastAlertedKeyRef = useRef<string>('');
-
-  const isAvailableForReminders =
-    staffDoc?.onShift === true &&
-    !staffDoc?.onBreak &&
-    staffDoc?.attendanceStatus !== 'lunch' &&
-    staffDoc?.attendanceStatus !== 'short_break';
 
   // Supervisors, admins, off-shift staff, and on-break staff must never receive washer chemical reminders
   const effectiveReminder =
     activeRole === 'supervisor' || activeRole === 'admin' || !isAvailableForReminders
       ? null
       : activeReminder;
+
+  // Lazy lookups: never subscribe to all orders or processes when idle
+  const matchedOrder = useOrderFeedStore(s =>
+    effectiveReminder ? (s.orderById?.[effectiveReminder.orderId] || s.orders.find(o => o.id === effectiveReminder.orderId)) : undefined
+  );
+  const matchedProcess = useOpsProcessStore(s => {
+    if (!effectiveReminder) return undefined;
+    if (effectiveReminder.processId && s.processById?.[effectiveReminder.processId]) {
+      return s.processById[effectiveReminder.processId];
+    }
+    return s.processes.find(p => p.id === effectiveReminder.processId || p.orderId === effectiveReminder.orderId);
+  });
+
+  useEffect(() => {
+    onActiveChange?.(Boolean(effectiveReminder));
+  }, [effectiveReminder, onActiveChange]);
 
   const isDetergent = effectiveReminder?.milestone === 'detergent';
   const isSoftener = effectiveReminder?.milestone === 'softener';
@@ -66,13 +84,6 @@ export function WasherReminderModal() {
   const snoozeLabel = isComplete ? 'Still running (+3m)' : 'Snooze (+2m)';
   const snoozeMins = isComplete ? 3 : 2;
 
-  const matchedProcess = effectiveReminder
-    ? (effectiveReminder.processId ? processes.find(p => p.id === effectiveReminder.processId) : undefined) ||
-      processes.find(p => p.orderId === effectiveReminder.orderId)
-    : undefined;
-  const matchedOrder = effectiveReminder
-    ? orders.find(o => o.id === effectiveReminder.orderId)
-    : undefined;
   const rawToken = matchedProcess?.tokenNumber || matchedOrder?.tokenNumber;
   const cleanToken = extractCleanTokenNumber(rawToken, (matchedOrder as any)?.tokens);
   const voiceText = effectiveReminder
@@ -88,6 +99,17 @@ export function WasherReminderModal() {
   const activeAlertKey = effectiveReminder
     ? `${effectiveReminder.processId}:${effectiveReminder.milestone}`
     : '';
+
+  const silenceIfActive = () => {
+    if (!isAlertActive() && !wasAlertingRef.current) return;
+    stopAlarm();
+    clearAssignmentNotifications();
+    if (Platform.OS === 'android') {
+      try {
+        SpinzoOverlay.dismissOverlay();
+      } catch { /* non-fatal */ }
+    }
+  };
 
   useEffect(() => {
     if (effectiveReminder) {
@@ -127,7 +149,9 @@ export function WasherReminderModal() {
         stopAlarm();
         clearAssignmentNotifications();
         if (Platform.OS === 'android') {
-          SpinzoOverlay.dismissOverlay();
+          try {
+            SpinzoOverlay.dismissOverlay();
+          } catch { /* non-fatal */ }
         }
       }
     }
@@ -141,7 +165,9 @@ export function WasherReminderModal() {
         stopAlarm();
         clearAssignmentNotifications();
         if (Platform.OS === 'android') {
-          SpinzoOverlay.dismissOverlay();
+          try {
+            SpinzoOverlay.dismissOverlay();
+          } catch { /* non-fatal */ }
         }
       }
     };
@@ -149,68 +175,60 @@ export function WasherReminderModal() {
 
   if (!effectiveReminder) return null;
 
-  const handleAction = async () => {
+  const handleAction = () => {
+    const reminder = effectiveReminder;
+    silenceIfActive();
     wasAlertingRef.current = false;
-    stopAlarm();
-    clearAssignmentNotifications();
-    if (Platform.OS === 'android') {
-      SpinzoOverlay.dismissOverlay();
-    }
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      if (isDetergent) {
-        const res = await markChemicalAdded(effectiveReminder.orderId, effectiveReminder.processId, 'detergent');
-        if (!res?.ok && res?.error && res.error !== 'already_added') {
-          setErrorMsg(res.error || 'Failed to record detergent addition');
-          return;
-        }
-      } else if (isSoftener) {
-        const res = await markChemicalAdded(effectiveReminder.orderId, effectiveReminder.processId, 'softener');
-        if (!res?.ok && res?.error && res.error !== 'already_added') {
-          setErrorMsg(res.error || 'Failed to record softener addition');
-          return;
-        }
-      } else if (isComplete) {
-        const res = await completeStep(effectiveReminder.orderId, effectiveReminder.processId);
-        if (!res?.ok && res?.error && !['already_completed', 'invalid_state'].includes(res.error)) {
-          setErrorMsg(res.error || 'Failed to complete wash cycle');
-          return;
-        }
-      }
-      lastAlertedKeyRef.current = '';
-      // Suppress locally for 2 min so the 5s milestone poller doesn't re-pop before Firestore updates
-      snoozeReminder(2);
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Action failed. Please try again.');
-    } finally {
-      setBusy(false);
+    lastAlertedKeyRef.current = '';
+    // Dismiss immediately (0ms!) and suppress locally for 2m so 5s poller doesn't re-pop before snapshot
+    snoozeReminder(2);
+
+    if (isDetergent) {
+      markChemicalAdded(reminder.orderId, reminder.processId, 'detergent')
+        .then((res) => {
+          if (!res?.ok && res?.error && res.error !== 'already_added') {
+            Alert.alert('Update Failed', res.error || 'Failed to record detergent addition');
+          }
+        })
+        .catch((err: any) => {
+          Alert.alert('Update Failed', err?.message || 'Failed to record detergent addition');
+        });
+    } else if (isSoftener) {
+      markChemicalAdded(reminder.orderId, reminder.processId, 'softener')
+        .then((res) => {
+          if (!res?.ok && res?.error && res.error !== 'already_added') {
+            Alert.alert('Update Failed', res.error || 'Failed to record softener addition');
+          }
+        })
+        .catch((err: any) => {
+          Alert.alert('Update Failed', err?.message || 'Failed to record softener addition');
+        });
+    } else if (isComplete) {
+      completeStep(reminder.orderId, reminder.processId)
+        .then((res) => {
+          if (!res?.ok && res?.error && !['already_completed', 'invalid_state'].includes(res.error)) {
+            Alert.alert('Update Failed', res.error || 'Failed to complete wash cycle');
+          }
+        })
+        .catch((err: any) => {
+          Alert.alert('Update Failed', err?.message || 'Failed to complete wash cycle');
+        });
     }
   };
 
   const handleSnooze = () => {
+    silenceIfActive();
     wasAlertingRef.current = false;
-    stopAlarm();
-    clearAssignmentNotifications();
-    if (Platform.OS === 'android') {
-      SpinzoOverlay.dismissOverlay();
-    }
     snoozeReminder(snoozeMins);
   };
 
   const handleDismiss = () => {
+    silenceIfActive();
     wasAlertingRef.current = false;
     lastAlertedKeyRef.current = '';
-    stopAlarm();
-    clearAssignmentNotifications();
-    if (Platform.OS === 'android') {
-      SpinzoOverlay.dismissOverlay();
-    }
     // Snooze for 5 minutes on explicit X dismiss so the 5s milestone poller doesn't immediately pop it right back up!
     snoozeReminder(5);
   };
-
-  const badgeBg = isDetergent ? 'bg-amber-100 text-amber-800' : isSoftener ? 'bg-purple-100 text-purple-800' : 'bg-green-100 text-green-800';
 
   return (
     <Modal visible={true} transparent={true} animationType="fade">
@@ -257,17 +275,10 @@ export function WasherReminderModal() {
             <Text className="text-textSecondary text-sm leading-relaxed">{description}</Text>
           </View>
 
-          {errorMsg ? (
-            <View className="bg-danger/20 border border-danger/40 p-2.5 rounded-xl mb-3">
-              <Text className="text-danger text-xs font-semibold">{errorMsg}</Text>
-            </View>
-          ) : null}
-
           {/* Action Buttons */}
           <View className="gap-2.5">
             <TouchableOpacity
               onPress={handleAction}
-              disabled={busy}
               className={`h-12 rounded-xl flex-row items-center justify-center ${
                 isDetergent
                   ? 'bg-amber-600'
@@ -276,23 +287,16 @@ export function WasherReminderModal() {
                   : 'bg-emerald-600'
               }`}
             >
-              {busy ? (
-                <ActivityIndicator color="#fff" />
+              {isComplete ? (
+                <CheckCircle2 size={18} color="#fff" className="mr-2" />
               ) : (
-                <>
-                  {isComplete ? (
-                    <CheckCircle2 size={18} color="#fff" className="mr-2" />
-                  ) : (
-                    <Droplets size={18} color="#fff" className="mr-2" />
-                  )}
-                  <Text className="text-white font-black text-sm">{actionLabel}</Text>
-                </>
+                <Droplets size={18} color="#fff" className="mr-2" />
               )}
+              <Text className="text-white font-black text-sm">{actionLabel}</Text>
             </TouchableOpacity>
 
             <TouchableOpacity
               onPress={handleSnooze}
-              disabled={busy}
               className="h-11 rounded-xl bg-bgDark border border-bgSurfaceLight items-center justify-center"
             >
               <Text className="text-textSecondary font-semibold text-xs">{snoozeLabel}</Text>

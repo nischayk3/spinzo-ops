@@ -87,6 +87,9 @@ object SpinzoOverlayManager {
     private var mediaPlayer: MediaPlayer? = null
     private var vibrator: Vibrator? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var fallbackWakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var notificationChannelCreated = false
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var ttsFailed = false
@@ -412,6 +415,12 @@ object SpinzoOverlayManager {
             }
             wakeLock = null
         } catch (e: Exception) {}
+        try {
+            if (fallbackWakeLock?.isHeld == true) {
+                fallbackWakeLock?.release()
+            }
+            fallbackWakeLock = null
+        } catch (e: Exception) {}
 
         val appContext = context.applicationContext ?: context
 
@@ -468,8 +477,41 @@ object SpinzoOverlayManager {
         }
     }
 
+    fun shutdown() {
+        stopAudioAndVibration()
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+            wakeLock = null
+        } catch (_: Exception) {}
+        try {
+            if (fallbackWakeLock?.isHeld == true) {
+                fallbackWakeLock?.release()
+            }
+            fallbackWakeLock = null
+        } catch (_: Exception) {}
+        try {
+            tts?.stop()
+            tts?.shutdown()
+        } catch (e: Exception) {
+            Log.w("SpinzoOverlay", "TTS shutdown error: ${e.message}")
+        }
+        tts = null
+        ttsReady = false
+        ttsFailed = false
+    }
+
     private fun ensureTtsInitialized(appContext: Context) {
         if (tts != null && (ttsReady || !ttsFailed)) return
+        // Clean up any failed prior TTS instance before re-creating
+        if (tts != null && ttsFailed) {
+            try {
+                tts?.stop()
+                tts?.shutdown()
+            } catch (_: Exception) {}
+            tts = null
+        }
         try {
             ttsReady = false
             ttsFailed = false
@@ -615,8 +657,31 @@ object SpinzoOverlayManager {
                             mediaPlayer = null
                         }
                     }
-                    prepare()
-                    start()
+                    setOnErrorListener { mp, _, _ ->
+                        try {
+                            mp.release()
+                        } catch (_: Exception) {}
+                        if (mediaPlayer === mp) {
+                            mediaPlayer = null
+                        }
+                        true
+                    }
+                    setOnPreparedListener { mp ->
+                        try {
+                            if (mediaPlayer === mp) {
+                                mp.start()
+                            } else {
+                                mp.release()
+                            }
+                        } catch (e: Exception) {
+                            Log.w("SpinzoOverlay", "MediaPlayer start error: ${e.message}")
+                            try { mp.release() } catch (_: Exception) {}
+                            if (mediaPlayer === mp) {
+                                mediaPlayer = null
+                            }
+                        }
+                    }
+                    prepareAsync()
                 }
             } else {
                 mediaPlayer = MediaPlayer.create(context, R.raw.alarm)?.apply {
@@ -695,7 +760,7 @@ object SpinzoOverlayManager {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channelId = "order_assignment"
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !notificationChannelCreated) {
             val soundUri = Uri.parse("android.resource://${context.packageName}/${R.raw.alarm}")
             val audioAttrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ALARM)
@@ -716,6 +781,7 @@ object SpinzoOverlayManager {
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
             nm.createNotificationChannel(channel)
+            notificationChannelCreated = true
         }
 
         val orderId = data["orderId"] ?: ""
@@ -791,13 +857,19 @@ object SpinzoOverlayManager {
             val appContext = context.applicationContext ?: context
             val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
             if (pm != null) {
+                try {
+                    if (fallbackWakeLock?.isHeld == true) {
+                        fallbackWakeLock?.release()
+                    }
+                } catch (_: Exception) {}
                 @Suppress("DEPRECATION")
-                val fallbackWakeLock = pm.newWakeLock(
+                fallbackWakeLock = pm.newWakeLock(
                     PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
                     "SpinzoOps:FallbackNotifWakeLock"
-                )
-                fallbackWakeLock.setReferenceCounted(false)
-                fallbackWakeLock.acquire(10_000L)
+                ).apply {
+                    setReferenceCounted(false)
+                    acquire(10_000L)
+                }
             }
         } catch (e: Exception) {
             Log.w("SpinzoOverlay", "Fallback WakeLock error: ${e.message}")

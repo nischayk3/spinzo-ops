@@ -22,7 +22,7 @@ export async function verifyPickupOTP(
   tokens?: Record<string, string>
 ): Promise<VerifyPickupResult> {
   try {
-    const callable = httpsCallable<OpsStatusSyncRequest, VerifyPickupResult>(functions, 'opsStatusSync');
+    const callable = httpsCallable<OpsStatusSyncRequest, VerifyPickupResult>(functions, 'opsStatusSyncAsia');
     const res = await callable({ orderId, otp, tokenNumber, tokens });
     return res.data;
   } catch (err: any) {
@@ -39,7 +39,7 @@ export async function verifyStoreOTP(
   otp: string
 ): Promise<VerifyPickupResult> {
   try {
-    const callable = httpsCallable<{ action: string; orderId: string; otp: string }, VerifyPickupResult>(functions, 'opsStatusSync');
+    const callable = httpsCallable<{ action: string; orderId: string; otp: string }, VerifyPickupResult>(functions, 'opsStatusSyncAsia');
     const res = await callable({ action: 'verifyStoreOTP', orderId, otp });
     return res.data;
   } catch (err: any) {
@@ -49,7 +49,7 @@ export async function verifyStoreOTP(
 
 export async function acceptTask(orderId: string, isDelivery?: boolean, taskId?: string): Promise<{ ok: boolean; error?: string }> {
   try {
-    const callable = httpsCallable<{ action: string; orderId: string; isDelivery?: boolean; taskId?: string }, { ok: boolean; error?: string }>(functions, 'opsStatusSync');
+    const callable = httpsCallable<{ action: string; orderId: string; isDelivery?: boolean; taskId?: string }, { ok: boolean; error?: string }>(functions, 'opsStatusSyncAsia');
     const res = await callable({ action: 'acceptTask', orderId, isDelivery: !!isDelivery, taskId });
     return res.data;
   } catch (err: any) {
@@ -65,7 +65,7 @@ export async function updatePickupMeta(
     const callable = httpsCallable<
       { action: string; orderId: string; isUrgent?: boolean; pickupNote?: string; userId?: string },
       { ok: boolean; error?: string }
-    >(functions, 'opsStatusSync');
+    >(functions, 'opsStatusSyncAsia');
     const res = await callable({ action: 'updatePickupMeta', orderId, ...params });
     return res.data;
   } catch (err: any) {

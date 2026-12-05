@@ -4,8 +4,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useOrderFeedStore } from '../../store/orderFeedStore';
 import { useOpsProcessStore } from '../../store/opsProcessStore';
 import { useStaffRosterStore } from '../../store/staffRosterStore';
-import { db, collection, getDocs, query, where } from '../../config/firebase';
+import { db, collection, getDocs, query, where, limit, Timestamp } from '../../config/firebase';
 import { useResponsive } from '../../utils/useResponsive';
+import type { FeedOrder } from '../../utils/orderFeed';
 import {
   REPORT_STAGE_KEYS,
   REPORT_STAGE_LABELS,
@@ -60,8 +61,20 @@ const rangeDates = (start: string, end: string): string[] => {
 
 type PresetKey = 'today' | 'yesterday' | '7d' | '30d' | 'month';
 
+// Session-level caches so reopening the sheet or switching presets avoids duplicate Firestore reads
+let cachedStaffDirectory: { riderNames: Record<string, string>; helpers: string[] } | null = null;
+const stageMetricsCache = new Map<string, { docs: StageMetricDoc[]; fetchedAt: number }>();
+const riderTasksRangeCache = new Map<
+  string,
+  { byOrder: Record<string, { pickupUid?: string; deliveryUid?: string }>; fetchedAt: number }
+>();
+const TODAY_CACHE_TTL_MS = 120_000;
+
 export function OperationsRecordSheet({ onClose }: { onClose?: () => void }) {
-  const { orders, initialize: initOrders } = useOrderFeedStore();
+  const orders = useOrderFeedStore(s => s.orders);
+  const historicalOrders = useOrderFeedStore(s => s.historicalOrders);
+  const initOrders = useOrderFeedStore(s => s.initialize);
+  const fetchHistoricalOrdersByDateRange = useOrderFeedStore(s => s.fetchHistoricalOrdersByDateRange);
   const processes = useOpsProcessStore(s => s.processes);
   const roster = useStaffRosterStore(s => s.roster);
   const { maxContainerStyle, isDesktop } = useResponsive();
@@ -72,26 +85,36 @@ export function OperationsRecordSheet({ onClose }: { onClose?: () => void }) {
   const [activePreset, setActivePreset] = useState<PresetKey | null>('today');
   const [selectedStaff, setSelectedStaff] = useState<string>('all');
   const [dataType, setDataType] = useState<'helper' | 'rider'>('helper');
+  const [rangeHistoricalOrders, setRangeHistoricalOrders] = useState<FeedOrder[]>([]);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(false);
 
   useEffect(() => {
     initOrders();
   }, [initOrders]);
 
-  // Load full staff directory (riders + helpers — roster store only tracks ON-SHIFT staff)
-  // plus task collections for accurate pickup/delivery rider attribution.
-  const [staffNames, setStaffNames] = useState<Record<string, string>>({});
-  const [directoryHelpers, setDirectoryHelpers] = useState<string[]>([]);
-  const [taskRiders, setTaskRiders] = useState<Record<string, { pickupUid?: string; deliveryUid?: string }>>({});
+  // Load staff directory once per session (small ops_staff collection — roster store only tracks ON-SHIFT staff).
+  // NEVER run unbounded getDocs on ops_tasks / ops_delivery_tasks!
+  const [staffNames, setStaffNames] = useState<Record<string, string>>(
+    () => cachedStaffDirectory?.riderNames || {}
+  );
+  const [directoryHelpers, setDirectoryHelpers] = useState<string[]>(
+    () => cachedStaffDirectory?.helpers || []
+  );
+  const [rangeTaskRiders, setRangeTaskRiders] = useState<
+    Record<string, { pickupUid?: string; deliveryUid?: string }>
+  >({});
 
   useEffect(() => {
+    if (cachedStaffDirectory) {
+      setStaffNames(cachedStaffDirectory.riderNames);
+      setDirectoryHelpers(cachedStaffDirectory.helpers);
+      return;
+    }
+
     let cancelled = false;
     (async () => {
       try {
-        const [staffSnap, taskSnap, delSnap] = await Promise.all([
-          getDocs(collection(db, 'ops_staff')),
-          getDocs(collection(db, 'ops_tasks')),
-          getDocs(collection(db, 'ops_delivery_tasks')),
-        ]);
+        const staffSnap = await getDocs(collection(db, 'ops_staff'));
         if (cancelled) return;
 
         const riderNames: Record<string, string> = {};
@@ -104,35 +127,120 @@ export function OperationsRecordSheet({ onClose }: { onClose?: () => void }) {
           else if (data.role === 'helper' || data.role === 'iron') helperSet.add(name);
         });
 
-        const byOrder: Record<string, { pickupUid?: string; deliveryUid?: string }> = {};
-        taskSnap.forEach(d => {
-          const assignee = (d.data() as any).assignee;
-          if (!assignee) return;
-          const orderId = (d.data() as any).orderId || d.id;
-          byOrder[orderId] = { ...(byOrder[orderId] || {}), pickupUid: assignee };
-        });
-        delSnap.forEach(d => {
-          const assignee = (d.data() as any).assignee;
-          if (!assignee) return;
-          const orderId = (d.data() as any).orderId || d.id;
-          byOrder[orderId] = { ...(byOrder[orderId] || {}), deliveryUid: assignee };
-        });
-
+        const helpers = Array.from(helperSet);
+        cachedStaffDirectory = { riderNames, helpers };
         setStaffNames(riderNames);
-        setDirectoryHelpers(Array.from(helperSet));
-        setTaskRiders(byOrder);
+        setDirectoryHelpers(helpers);
       } catch (err) {
-        console.warn('[OperationsRecord] staff/task directory load failed:', err);
+        console.warn('[OperationsRecord] staff directory load failed:', err);
       }
     })();
     return () => { cancelled = true; };
   }, []);
 
+  // Fetch date-bounded completed orders for the selected date range so helper piece counts
+  // and rider pickup/delivery attribution stay 100% accurate with active-only orderFeedStore.
+  useEffect(() => {
+    let cancelled = false;
+    const rangeStartMs = dayStartMs(startDate);
+    const rangeEndMs = dayStartMs(endDate) + 86400000;
+
+    setHistoryLoading(true);
+    fetchHistoricalOrdersByDateRange(rangeStartMs, rangeEndMs)
+      .then((fetched) => {
+        if (!cancelled && Array.isArray(fetched)) {
+          setRangeHistoricalOrders(fetched);
+        }
+      })
+      .catch((err) => {
+        console.warn('[OperationsRecord] historical orders fetch failed:', err);
+      })
+      .finally(() => {
+        if (!cancelled) setHistoryLoading(false);
+      });
+
+    return () => { cancelled = true; };
+  }, [startDate, endDate, fetchHistoricalOrdersByDateRange]);
+
+  // Bounded date-range fallback for rider attribution ONLY when viewing Riders tab
+  // (primary attribution comes directly from order.riderId / order.deliveryRiderId).
+  useEffect(() => {
+    if (dataType !== 'rider') return;
+    const cacheKey = `${startDate}__${endDate}`;
+    const cached = riderTasksRangeCache.get(cacheKey);
+    const isFresh =
+      cached && (endDate < todayStr || Date.now() - cached.fetchedAt < TODAY_CACHE_TTL_MS);
+    if (isFresh) {
+      setRangeTaskRiders(cached.byOrder);
+      return;
+    }
+
+    let cancelled = false;
+    const rangeStartTs = Timestamp.fromMillis(dayStartMs(startDate));
+    const rangeEndTs = Timestamp.fromMillis(dayStartMs(endDate) + 86400000);
+
+    (async () => {
+      try {
+        const [taskSnap, delSnap] = await Promise.all([
+          getDocs(
+            query(
+              collection(db, 'ops_tasks'),
+              where('assignedAt', '>=', rangeStartTs),
+              where('assignedAt', '<=', rangeEndTs),
+              limit(500)
+            )
+          ).catch(() => null),
+          getDocs(
+            query(
+              collection(db, 'ops_delivery_tasks'),
+              where('assignedAt', '>=', rangeStartTs),
+              where('assignedAt', '<=', rangeEndTs),
+              limit(500)
+            )
+          ).catch(() => null),
+        ]);
+        if (cancelled) return;
+
+        const byOrder: Record<string, { pickupUid?: string; deliveryUid?: string }> = {};
+        taskSnap?.forEach(d => {
+          const data = d.data() as any;
+          if (!data.assignee) return;
+          const orderId = data.orderId || d.id;
+          byOrder[orderId] = { ...(byOrder[orderId] || {}), pickupUid: data.assignee };
+        });
+        delSnap?.forEach(d => {
+          const data = d.data() as any;
+          if (!data.assignee) return;
+          const orderId = data.orderId || d.id;
+          byOrder[orderId] = { ...(byOrder[orderId] || {}), deliveryUid: data.assignee };
+        });
+
+        riderTasksRangeCache.set(cacheKey, { byOrder, fetchedAt: Date.now() });
+        setRangeTaskRiders(byOrder);
+      } catch (err) {
+        console.warn('[OperationsRecord] bounded rider tasks fallback failed:', err);
+      }
+    })();
+
+    return () => { cancelled = true; };
+  }, [dataType, startDate, endDate, todayStr]);
+
   // Load permanent per-load stage metrics from ops_stage_metrics for the selected date range
+  // with session-level caching per (startDate, endDate) so preset switching doesn't re-read Firestore.
   const [stageMetrics, setStageMetrics] = useState<StageMetricDoc[]>([]);
   const [metricsLoading, setMetricsLoading] = useState<boolean>(false);
 
   useEffect(() => {
+    const cacheKey = `${startDate}__${endDate}`;
+    const cached = stageMetricsCache.get(cacheKey);
+    const isFresh =
+      cached && (endDate < todayStr || Date.now() - cached.fetchedAt < TODAY_CACHE_TTL_MS);
+    if (isFresh) {
+      setStageMetrics(cached.docs);
+      setMetricsLoading(false);
+      return;
+    }
+
     let cancelled = false;
     setMetricsLoading(true);
     (async () => {
@@ -169,6 +277,7 @@ export function OperationsRecordSheet({ onClose }: { onClose?: () => void }) {
             dateKey: data.dateKey,
           });
         });
+        stageMetricsCache.set(cacheKey, { docs, fetchedAt: Date.now() });
         setStageMetrics(docs);
       } catch (err) {
         console.warn('[OperationsRecord] ops_stage_metrics load failed:', err);
@@ -178,7 +287,34 @@ export function OperationsRecordSheet({ onClose }: { onClose?: () => void }) {
       }
     })();
     return () => { cancelled = true; };
-  }, [startDate, endDate]);
+  }, [startDate, endDate, todayStr]);
+
+  // Merge live active orders + date-bounded historical orders (deduped by order.id, live wins)
+  const mergedOrders = useMemo(() => {
+    const map = new Map<string, FeedOrder>();
+    for (const o of historicalOrders) map.set(o.id, o);
+    for (const o of rangeHistoricalOrders) map.set(o.id, o);
+    for (const o of orders) map.set(o.id, o);
+    return Array.from(map.values());
+  }, [orders, historicalOrders, rangeHistoricalOrders]);
+
+  // Derive rider attribution directly from order.riderId / order.deliveryRiderId,
+  // supplemented by date-bounded ops_tasks/ops_delivery_tasks fallback when present.
+  const taskRiders = useMemo(() => {
+    const byOrder: Record<string, { pickupUid?: string; deliveryUid?: string }> = {
+      ...rangeTaskRiders,
+    };
+    for (const o of mergedOrders) {
+      if (o.riderId || o.deliveryRiderId) {
+        const prev = byOrder[o.id] || {};
+        byOrder[o.id] = {
+          pickupUid: o.riderId || prev.pickupUid,
+          deliveryUid: o.deliveryRiderId || prev.deliveryUid,
+        };
+      }
+    }
+    return byOrder;
+  }, [mergedOrders, rangeTaskRiders]);
 
   const riderNameByUid = useMemo(() => {
     const map: Record<string, string> = { ...staffNames };
@@ -251,8 +387,8 @@ export function OperationsRecordSheet({ onClose }: { onClose?: () => void }) {
 
   // ====== DEDUPLICATED HELPER & RIDER REPORTS ======
   const helperEvents = useMemo(
-    () => collectHelperStageEvents({ stageMetrics, processes, orders, startDate, endDate }),
-    [stageMetrics, processes, orders, startDate, endDate]
+    () => collectHelperStageEvents({ stageMetrics, processes, orders: mergedOrders, startDate, endDate }),
+    [stageMetrics, processes, mergedOrders, startDate, endDate]
   );
 
   const helperReport = useMemo(
@@ -263,7 +399,7 @@ export function OperationsRecordSheet({ onClose }: { onClose?: () => void }) {
   const riderReport = useMemo(
     () =>
       buildRiderReport({
-        orders,
+        orders: mergedOrders,
         taskRiders,
         riderNameByUid,
         startDate,
@@ -271,7 +407,7 @@ export function OperationsRecordSheet({ onClose }: { onClose?: () => void }) {
         selectedStaff,
         dates,
       }),
-    [orders, taskRiders, riderNameByUid, startDate, endDate, selectedStaff, dates]
+    [mergedOrders, taskRiders, riderNameByUid, startDate, endDate, selectedStaff, dates]
   );
 
   // All staff filter pills (includes historical & off-shift staff)
@@ -288,7 +424,7 @@ export function OperationsRecordSheet({ onClose }: { onClose?: () => void }) {
     roster.riders.forEach(r => { if (r.name) names.add(r.name); });
     Object.values(riderNameByUid).forEach(n => { if (n) names.add(n); });
     let hasUnassigned = false;
-    orders.forEach(o => {
+    mergedOrders.forEach(o => {
       const pickupName = resolveRiderName(o, 'pickup', taskRiders, riderNameByUid);
       const deliveryName = resolveRiderName(o, 'delivery', taskRiders, riderNameByUid);
       if (pickupName === 'Unassigned' && deliveryName === 'Unassigned') {
@@ -300,7 +436,7 @@ export function OperationsRecordSheet({ onClose }: { onClose?: () => void }) {
     const sorted = Array.from(names).sort((a, b) => a.localeCompare(b));
     if (hasUnassigned) sorted.push('Unassigned');
     return sorted;
-  }, [roster.riders, orders, riderNameByUid, taskRiders]);
+  }, [roster.riders, mergedOrders, riderNameByUid, taskRiders]);
 
   const activeNames = dataType === 'helper' ? allHelperNames : allRiderNames;
   const activeWorkerCount = dataType === 'helper' ? helperReport.rows.length : riderReport.rows.length;
@@ -331,7 +467,7 @@ export function OperationsRecordSheet({ onClose }: { onClose?: () => void }) {
                   <Text className="text-gray-500 text-xs">
                     {dates.length} day{dates.length > 1 ? 's' : ''} · {activeWorkerCount} staff active
                   </Text>
-                  {metricsLoading && dataType === 'helper' && (
+                  {((metricsLoading && dataType === 'helper') || (historyLoading && dataType === 'rider')) && (
                     <ActivityIndicator size="small" color="#994bff" />
                   )}
                 </View>

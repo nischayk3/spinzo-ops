@@ -1,10 +1,10 @@
 import { create } from 'zustand';
-import { Platform } from 'react-native';
+import { Platform, Vibration } from 'react-native';
 import { db } from '../config/firebase';
 import { doc, onSnapshot, query, collection, where, setDoc, getDoc, updateDoc, deleteField } from '../config/firebase';
 import { parseOpsTask, shouldAnnounce, taskAlertKey, isPending, resolveDeliveryBundleCount, OpsTask } from '../utils/opsTasks';
 import { resolveCustomerCoordinates } from '../utils/storeGeo';
-import { primeAlerts, announceAssignedPickup, announceAssignedDelivery, stopAlarm } from '../utils/alerts';
+import { primeAlerts, stopAlarm } from '../utils/alerts';
 import { cancelAllStageNudgeTimers } from '../utils/systemNotifications';
 import { useWasherReminderStore } from './washerReminderStore';
 import * as Notifications from 'expo-notifications';
@@ -13,6 +13,10 @@ import { SpinzoOverlay } from 'spinzo-overlay';
 // Persist announced task ids so a page reload doesn't re-announce the same pickup.
 const ANNOUNCED_KEY = 'opsAnnouncedTasks';
 const isWeb = Platform.OS === 'web';
+const ACTIVE_PICKUP_TASK_STATUSES = ['pending', 'assigned', 'accepted', 'in_transit_to_store'];
+const ACTIVE_DELIVERY_TASK_STATUSES = ['pending', 'assigned', 'out_for_delivery'];
+const OPTIMISTIC_PATCH_TTL_MS = 15_000;
+
 function loadAnnounced(): Set<string> {
   if (!isWeb) return new Set();
   try {
@@ -98,13 +102,22 @@ export interface DeliveryTask {
   isExpress?: boolean;
 }
 
+interface PendingPatchEntry<T> {
+  opId: string;
+  patch: Partial<T>;
+  expiresAtMs: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 interface OpsStaffState {
   staffDoc: StaffDoc | null;
   myTasks: OpsTask[];
   myDeliveries: DeliveryTask[];
   isLoading: boolean;
   error: string | null;
-  initialize: (uid: string) => void;
+  initialize: (uid: string, role?: string) => void;
+  applyOptimisticTaskPatch: (orderId: string, patch: Partial<OpsTask>) => () => void;
+  applyOptimisticDeliveryPatch: (orderId: string, patch: Partial<DeliveryTask>) => () => void;
   goOnShift: (uid: string, role: string, phone: string, name?: string, extra?: Record<string, unknown>) => Promise<void>;
   setBreakState: (uid: string, status: 'working' | 'lunch' | 'short_break') => Promise<void>;
   goOffShift: (uid: string) => Promise<void>;
@@ -117,8 +130,16 @@ let unsubStaff: (() => void) | null = null;
 let unsubTasks: (() => void) | null = null;
 let unsubDeliveries: (() => void) | null = null;
 let activeInitializedUid: string | null = null;
+let activeShouldListenRiderTasks: boolean | null = null;
 let rawTasks: OpsTask[] = [];
 let rawDeliveries: DeliveryTask[] = [];
+let patchSeq = 0;
+let lastSyncedTokenUid: string | null = null;
+let lastSyncedToken: string | null = null;
+
+const pendingTaskPatches = new Map<string, PendingPatchEntry<OpsTask>>();
+const pendingDeliveryPatches = new Map<string, PendingPatchEntry<DeliveryTask>>();
+
 const activeOrderUnsubs = new Map<string, () => void>();
 const activeOrderData = new Map<string, Record<string, any>>();
 const activeOrderSig = new Map<string, string>();
@@ -126,6 +147,17 @@ const activeUserProfiles = new Map<string, Record<string, any>>();
 const pendingUserLookups = new Set<string>();
 // Tracks ids we've already alerted on so a refresh/re-subscribe doesn't re-announce.
 const announcedTaskIds = loadAnnounced();
+
+function clearPendingPatches() {
+  for (const entry of pendingTaskPatches.values()) {
+    clearTimeout(entry.timer);
+  }
+  pendingTaskPatches.clear();
+  for (const entry of pendingDeliveryPatches.values()) {
+    clearTimeout(entry.timer);
+  }
+  pendingDeliveryPatches.clear();
+}
 
 function clearActiveOrderListeners(clearRaw = true) {
   activeOrderUnsubs.forEach((unsub) => {
@@ -200,107 +232,221 @@ function resolveCanonicalTotal(ord: any, task: any): number | undefined {
   return undefined;
 }
 
+function isPatchSatisfiedByServer<T extends Record<string, any>>(serverItem: T, patch: Partial<T>): boolean {
+  for (const key of Object.keys(patch) as (keyof T)[]) {
+    const expected = patch[key];
+    const actual = serverItem[key];
+    // For timestamps like acceptedAt / pickedUpAt, any truthy server value reconciles a truthy optimistic value
+    if (key === 'acceptedAt' || key === 'pickedUpAt' || key === 'deliveredAt') {
+      if (Boolean(expected) && !actual) return false;
+      continue;
+    }
+    if (actual !== expected) return false;
+  }
+  return true;
+}
+
+/**
+ * Lightweight shallow field signature for active order snapshots.
+ * Explicitly excludes `riderLocation` and `updatedAt` so 15s GPS broadcasts never trigger UI re-renders,
+ * while avoiding expensive JSON.stringify() over large nested items/address/label arrays.
+ */
+function computeActiveOrderSignature(od: Record<string, any>): string {
+  const lat = od.latitude ?? od.address?.latitude ?? od.address?.location?.latitude ?? od.address?.coords?.latitude ?? '';
+  const lng = od.longitude ?? od.address?.longitude ?? od.address?.location?.longitude ?? od.address?.coords?.longitude ?? '';
+  const addrText = resolveAddressText(od.deliveryAddress || od.pickupAddress || od.address || od.customerAddress) || '';
+  const pd = od.pickupDetails || od.pickupSlot;
+  const pdSig = pd ? `${pd.scheduledDate || pd.date || ''}|${pd.scheduledTime || pd.time || pd.slot || ''}|${pd.isInstant ? 1 : 0}` : '';
+
+  let itemsSig = '0';
+  if (Array.isArray(od.items)) {
+    let totalQty = 0;
+    let totalPrice = 0;
+    for (let i = 0; i < od.items.length; i++) {
+      const it = od.items[i];
+      totalQty += Number(it?.quantity ?? it?.qty ?? it?.weight ?? 0) || 0;
+      totalPrice += Number(it?.price ?? it?.total ?? it?.amount ?? 0) || 0;
+    }
+    itemsSig = `${od.items.length}:${totalQty}:${totalPrice}`;
+  }
+
+  let tokensSig = '';
+  if (od.tokens && typeof od.tokens === 'object') {
+    const keys = Object.keys(od.tokens);
+    tokensSig = keys.map((k) => `${k}=${od.tokens[k] ?? ''}`).join(',');
+  }
+
+  const blLen = Array.isArray(od.bundleLabels) ? od.bundleLabels.length : 0;
+  const oblLen = Array.isArray(od.opsDetails?.bundleLabels) ? od.opsDetails.bundleLabels.length : 0;
+  const caMs =
+    typeof od.createdAt === 'number'
+      ? od.createdAt
+      : typeof od.createdAt?.seconds === 'number'
+        ? od.createdAt.seconds
+        : String(od.createdAt || '');
+
+  return [
+    od.status || '',
+    od.customerName || od.userName || '',
+    od.customerPhone || od.userPhone || '',
+    lat,
+    lng,
+    addrText,
+    pdSig,
+    od.deliveryDate || '',
+    od.deliveryTime || od.deliverySlot || '',
+    od.billDetails?.total ?? od.totalAmount ?? '',
+    od.billDetails?.discount ?? '',
+    itemsSig,
+    od.paymentStatus || '',
+    od.paymentMode || od.paymentMethod || '',
+    od.tokenNumber || '',
+    tokensSig,
+    od.opsMeta?.isUrgent ?? od.isUrgent ?? '',
+    od.opsMeta?.pickupNote ?? od.pickupNote ?? '',
+    caMs,
+    blLen,
+    oblLen,
+    od.bundleCount ?? '',
+    od.packagingProof?.bundles ?? '',
+    od.opsDetails?.bundles ?? '',
+    od.opsDetails?.packagingProof?.bundles ?? '',
+  ].join('|');
+}
+
 function mergeTasksWithOrders(): { myTasks: OpsTask[]; myDeliveries: DeliveryTask[] } {
+  const now = Date.now();
+
   const mergedTasks = rawTasks.map((t) => {
-    const ord = activeOrderData.get(t.orderId || t.id);
+    const oid = t.orderId || t.id;
+    const ord = activeOrderData.get(oid);
     const userDoc = t.userId ? activeUserProfiles.get(t.userId) : undefined;
-    if (!ord && !userDoc) return t;
+    let base: OpsTask = t;
 
-    const coords = resolveCustomerCoordinates([ord, t]);
-    const items =
-      Array.isArray(ord?.items) && ord.items.length > 0
-        ? ord.items
-        : (Array.isArray(t.items) && t.items.length > 0 ? t.items : (ord?.items || t.items));
-    const totalAmount = resolveCanonicalTotal(ord, t);
-    const ordAddr = resolveAddressText(ord?.pickupAddress || ord?.address || ord?.customerAddress);
-    const derivedSlot =
-      t.pickupSlot ||
-      ord?.pickupDetails ||
-      ord?.pickupSlot ||
-      (ord?.slot || ord?.pickupTime || ord?.pickupDate
-        ? {
-            scheduledTime: ord?.pickupTime || ord?.slot || undefined,
-            scheduledDate: ord?.pickupDate || undefined,
-            isInstant: Boolean(ord?.isInstant),
-          }
-        : null);
+    if (ord || userDoc) {
+      const coords = resolveCustomerCoordinates([ord, t]);
+      const items =
+        Array.isArray(ord?.items) && ord.items.length > 0
+          ? ord.items
+          : (Array.isArray(t.items) && t.items.length > 0 ? t.items : (ord?.items || t.items));
+      const totalAmount = resolveCanonicalTotal(ord, t);
+      const ordAddr = resolveAddressText(ord?.pickupAddress || ord?.address || ord?.customerAddress);
+      const derivedSlot =
+        t.pickupSlot ||
+        ord?.pickupDetails ||
+        ord?.pickupSlot ||
+        (ord?.slot || ord?.pickupTime || ord?.pickupDate
+          ? {
+              scheduledTime: ord?.pickupTime || ord?.slot || undefined,
+              scheduledDate: ord?.pickupDate || undefined,
+              isInstant: Boolean(ord?.isInstant),
+            }
+          : null);
 
-    return {
-      ...t,
-      customerName: resolveName(t, ord, userDoc) || t.customerName,
-      customerPhone: resolvePhone(t, ord, userDoc) || t.customerPhone,
-      pickupAddress: t.pickupAddress || ordAddr,
-      pickupSlot: derivedSlot,
-      createdAt: ord?.createdAt || t.createdAt,
-      assignedAt: t.assignedAt || ord?.assignedAt,
-      items,
-      totalAmount,
-      billDetails: ord?.billDetails || t.billDetails,
-      vendorId: ord?.vendorId || t.vendorId || 'default',
-      paymentStatus: ord?.paymentStatus || t.paymentStatus,
-      paymentMode: ord?.paymentMode || ord?.paymentMethod || t.paymentMode,
-      notes: ord?.notes || ord?.instruction || t.notes,
-      pickupNote: ord?.opsMeta?.pickupNote ?? ord?.pickupNote ?? t.pickupNote,
-      isUrgent: ord?.opsMeta?.isUrgent ?? ord?.isUrgent ?? t.isUrgent,
-      isExpress: Boolean(
-        t.isExpress ||
-        ord?.isExpress ||
-        ord?.turnaroundMode === 'express_6_8h' ||
-        ord?.pickupDetails?.isExpress ||
-        ord?.billDetails?.isExpress
-      ),
-      tokenNumber: ord?.tokenNumber || t.tokenNumber,
-      tokens: ord?.tokens || t.tokens,
-      latitude: coords?.latitude,
-      longitude: coords?.longitude,
-      orderStatus: ord?.status ?? t.orderStatus,
-    };
+      base = {
+        ...t,
+        customerName: resolveName(t, ord, userDoc) || t.customerName,
+        customerPhone: resolvePhone(t, ord, userDoc) || t.customerPhone,
+        pickupAddress: t.pickupAddress || ordAddr,
+        pickupSlot: derivedSlot,
+        createdAt: ord?.createdAt || t.createdAt,
+        assignedAt: t.assignedAt || ord?.assignedAt,
+        items,
+        totalAmount,
+        billDetails: ord?.billDetails || t.billDetails,
+        vendorId: ord?.vendorId || t.vendorId || 'default',
+        paymentStatus: ord?.paymentStatus || t.paymentStatus,
+        paymentMode: ord?.paymentMode || ord?.paymentMethod || t.paymentMode,
+        notes: ord?.notes || ord?.instruction || t.notes,
+        pickupNote: ord?.opsMeta?.pickupNote ?? ord?.pickupNote ?? t.pickupNote,
+        isUrgent: ord?.opsMeta?.isUrgent ?? ord?.isUrgent ?? t.isUrgent,
+        isExpress: Boolean(
+          t.isExpress ||
+          ord?.isExpress ||
+          ord?.turnaroundMode === 'express_6_8h' ||
+          ord?.pickupDetails?.isExpress ||
+          ord?.billDetails?.isExpress
+        ),
+        tokenNumber: ord?.tokenNumber || t.tokenNumber,
+        tokens: ord?.tokens || t.tokens,
+        latitude: coords?.latitude,
+        longitude: coords?.longitude,
+        orderStatus: ord?.status ?? t.orderStatus,
+      };
+    }
+
+    const pending = pendingTaskPatches.get(oid) || pendingTaskPatches.get(t.id);
+    if (pending) {
+      if (now >= pending.expiresAtMs || isPatchSatisfiedByServer(base, pending.patch)) {
+        clearTimeout(pending.timer);
+        pendingTaskPatches.delete(oid);
+        pendingTaskPatches.delete(t.id);
+      } else {
+        return { ...base, ...pending.patch };
+      }
+    }
+    return base;
   });
 
   const mergedDeliveries = rawDeliveries.map((d) => {
-    const ord = activeOrderData.get(d.orderId || d.id);
+    const oid = d.orderId || d.id;
+    const ord = activeOrderData.get(oid);
     const userDoc = d.userId ? activeUserProfiles.get(d.userId) : undefined;
-    if (!ord && !userDoc) return d;
+    let base: DeliveryTask = d;
 
-    const coords = resolveCustomerCoordinates([ord, d]);
-    const items = Array.isArray(ord?.items) && ord.items.length > 0 ? ord.items : d.items;
-    const totalAmount = resolveCanonicalTotal(ord, d);
-    const ordAddr = resolveAddressText(ord?.deliveryAddress || ord?.pickupAddress || ord?.address || ord?.customerAddress);
-    const bundleLabels =
-      Array.isArray(d.bundleLabels) && d.bundleLabels.length > 0
-        ? d.bundleLabels
-        : Array.isArray(ord?.bundleLabels) && ord.bundleLabels.length > 0
-          ? ord.bundleLabels
-          : Array.isArray(ord?.opsDetails?.bundleLabels) && ord.opsDetails.bundleLabels.length > 0
-            ? ord.opsDetails.bundleLabels
-            : undefined;
+    if (ord || userDoc) {
+      const coords = resolveCustomerCoordinates([ord, d]);
+      const items = Array.isArray(ord?.items) && ord.items.length > 0 ? ord.items : d.items;
+      const totalAmount = resolveCanonicalTotal(ord, d);
+      const ordAddr = resolveAddressText(ord?.deliveryAddress || ord?.pickupAddress || ord?.address || ord?.customerAddress);
+      const bundleLabels =
+        Array.isArray(d.bundleLabels) && d.bundleLabels.length > 0
+          ? d.bundleLabels
+          : Array.isArray(ord?.bundleLabels) && ord.bundleLabels.length > 0
+            ? ord.bundleLabels
+            : Array.isArray(ord?.opsDetails?.bundleLabels) && ord.opsDetails.bundleLabels.length > 0
+              ? ord.opsDetails.bundleLabels
+              : undefined;
 
-    return {
-      ...d,
-      customerName: resolveName(d, ord, userDoc) || d.customerName || '',
-      customerPhone: resolvePhone(d, ord, userDoc) || d.customerPhone || '',
-      deliveryAddress: d.deliveryAddress || ordAddr || '',
-      deliveryDate: d.deliveryDate || ord?.deliveryDate || ord?.deliveryDetails?.scheduledDate || ord?.pickupDetails?.scheduledDate || null,
-      deliveryTime: d.deliveryTime || ord?.deliveryTime || ord?.deliverySlot || ord?.deliveryDetails?.scheduledTime || null,
-      createdAt: ord?.createdAt || d.createdAt,
-      assignedAt: d.assignedAt || ord?.deliveryAssignedAt || ord?.assignedAt,
-      items,
-      totalAmount,
-      billDetails: ord?.billDetails || d.billDetails,
-      paymentStatus: ord?.paymentStatus || d.paymentStatus || null,
-      paymentMode: ord?.paymentMode || ord?.paymentMethod || d.paymentMode || null,
-      bundleCount: resolveDeliveryBundleCount(d, ord) ?? 1,
-      bundleLabels,
-      tokenNumber: ord?.tokenNumber || d.tokenNumber || null,
-      tokens: ord?.tokens || d.tokens || null,
-      latitude: coords?.latitude,
-      longitude: coords?.longitude,
-      notes: ord?.notes || ord?.instruction || d.notes,
-      pickupNote: ord?.opsMeta?.pickupNote ?? ord?.pickupNote ?? d.pickupNote,
-      isUrgent: Boolean(ord?.opsMeta?.isUrgent ?? ord?.isUrgent ?? d.isUrgent),
-      isExpress: Boolean(d.isExpress || ord?.isExpress || ord?.turnaroundMode === 'express_6_8h') || undefined,
-      orderStatus: ord?.status ?? d.orderStatus,
-    };
+      base = {
+        ...d,
+        customerName: resolveName(d, ord, userDoc) || d.customerName || '',
+        customerPhone: resolvePhone(d, ord, userDoc) || d.customerPhone || '',
+        deliveryAddress: d.deliveryAddress || ordAddr || '',
+        deliveryDate: d.deliveryDate || ord?.deliveryDate || ord?.deliveryDetails?.scheduledDate || ord?.pickupDetails?.scheduledDate || null,
+        deliveryTime: d.deliveryTime || ord?.deliveryTime || ord?.deliverySlot || ord?.deliveryDetails?.scheduledTime || null,
+        createdAt: ord?.createdAt || d.createdAt,
+        assignedAt: d.assignedAt || ord?.deliveryAssignedAt || ord?.assignedAt,
+        items,
+        totalAmount,
+        billDetails: ord?.billDetails || d.billDetails,
+        paymentStatus: ord?.paymentStatus || d.paymentStatus || null,
+        paymentMode: ord?.paymentMode || ord?.paymentMethod || d.paymentMode || null,
+        bundleCount: resolveDeliveryBundleCount(d, ord) ?? 1,
+        bundleLabels,
+        tokenNumber: ord?.tokenNumber || d.tokenNumber || null,
+        tokens: ord?.tokens || d.tokens || null,
+        latitude: coords?.latitude,
+        longitude: coords?.longitude,
+        notes: ord?.notes || ord?.instruction || d.notes,
+        pickupNote: ord?.opsMeta?.pickupNote ?? ord?.pickupNote ?? d.pickupNote,
+        isUrgent: Boolean(ord?.opsMeta?.isUrgent ?? ord?.isUrgent ?? d.isUrgent),
+        isExpress: Boolean(d.isExpress || ord?.isExpress || ord?.turnaroundMode === 'express_6_8h') || undefined,
+        orderStatus: ord?.status ?? d.orderStatus,
+      };
+    }
+
+    const pending = pendingDeliveryPatches.get(oid) || pendingDeliveryPatches.get(d.id);
+    if (pending) {
+      if (now >= pending.expiresAtMs || isPatchSatisfiedByServer(base, pending.patch)) {
+        clearTimeout(pending.timer);
+        pendingDeliveryPatches.delete(oid);
+        pendingDeliveryPatches.delete(d.id);
+      } else {
+        return { ...base, ...pending.patch };
+      }
+    }
+    return base;
   });
 
   return { myTasks: mergedTasks, myDeliveries: mergedDeliveries };
@@ -370,34 +516,7 @@ function syncActiveOrderListeners(set: (partial: Partial<OpsStaffState>) => void
           return;
         }
         const od = orderSnap.data() || {};
-        // Exclude riderLocation & updatedAt so GPS broadcasts never trigger UI re-renders
-        const sig = JSON.stringify({
-          s: od.status,
-          cn: od.customerName || od.userName,
-          cp: od.customerPhone || od.userPhone,
-          lat: od.latitude ?? od.address?.latitude ?? od.address?.location?.latitude ?? od.address?.coords?.latitude,
-          lng: od.longitude ?? od.address?.longitude ?? od.address?.location?.longitude ?? od.address?.coords?.longitude,
-          addr: od.address,
-          pd: od.pickupDetails || od.pickupSlot,
-          dd: od.deliveryDate,
-          dt: od.deliveryTime || od.deliverySlot,
-          tot: od.billDetails?.total ?? od.totalAmount,
-          disc: od.billDetails?.discount,
-          it: od.items,
-          ps: od.paymentStatus,
-          pm: od.paymentMode || od.paymentMethod,
-          tk: od.tokens,
-          tkn: od.tokenNumber,
-          urg: od.opsMeta?.isUrgent ?? od.isUrgent,
-          pnote: od.opsMeta?.pickupNote ?? od.pickupNote,
-          ca: od.createdAt,
-          bl: od.bundleLabels,
-          obl: od.opsDetails?.bundleLabels,
-          bc: od.bundleCount,
-          pb: od.packagingProof?.bundles,
-          ob: od.opsDetails?.bundles,
-          opb: od.opsDetails?.packagingProof?.bundles,
-        });
+        const sig = computeActiveOrderSignature(od);
         if (activeOrderSig.get(oid) === sig) return;
         activeOrderSig.set(oid, sig);
         activeOrderData.set(oid, od);
@@ -434,12 +553,21 @@ export async function syncFCMToken(uid: string): Promise<string | null> {
     }
 
     if (token) {
-      console.log(`[opsStaff] Successfully synced FCM token for ${uid}`);
+      const existingDocToken = useOpsStaffStore.getState().staffDoc?.fcmToken;
+      if ((lastSyncedTokenUid === uid && token === lastSyncedToken) || token === existingDocToken) {
+        lastSyncedTokenUid = uid;
+        lastSyncedToken = token;
+        return token;
+      }
+
+      console.log(`[opsStaff] Syncing changed FCM token for ${uid}`);
       await setDoc(
         doc(db, 'ops_staff', uid),
         { fcmToken: token },
         { merge: true }
       );
+      lastSyncedTokenUid = uid;
+      lastSyncedToken = token;
       return token;
     }
   } catch (err) {
@@ -455,15 +583,42 @@ export const useOpsStaffStore = create<OpsStaffState>((set, get) => ({
   isLoading: false,
   error: null,
 
-  initialize: (uid) => {
-    if (activeInitializedUid === uid && unsubStaff && unsubTasks && unsubDeliveries) {
+  initialize: (uid, role) => {
+    const shouldListenRiderTasks = !role || role === 'rider';
+
+    if (
+      activeInitializedUid === uid &&
+      activeShouldListenRiderTasks === shouldListenRiderTasks &&
+      unsubStaff &&
+      (!shouldListenRiderTasks || (unsubTasks && unsubDeliveries))
+    ) {
       return;
     }
+
+    // If only role narrowed away from rider on the same uid, detach rider task listeners
+    // without restarting the ops_staff/{uid} listener.
+    if (activeInitializedUid === uid && unsubStaff && !shouldListenRiderTasks) {
+      unsubTasks?.();
+      unsubDeliveries?.();
+      unsubTasks = null;
+      unsubDeliveries = null;
+      activeShouldListenRiderTasks = false;
+      clearActiveOrderListeners(true);
+      clearPendingPatches();
+      set({ myTasks: [], myDeliveries: [] });
+      return;
+    }
+
     unsubStaff?.();
     unsubTasks?.();
     unsubDeliveries?.();
+    unsubStaff = null;
+    unsubTasks = null;
+    unsubDeliveries = null;
     clearActiveOrderListeners(true);
+    clearPendingPatches();
     activeInitializedUid = uid;
+    activeShouldListenRiderTasks = shouldListenRiderTasks;
 
     set({ isLoading: true });
     syncFCMToken(uid);
@@ -477,6 +632,10 @@ export const useOpsStaffStore = create<OpsStaffState>((set, get) => ({
         }
         const d = snap.data() as StaffDoc;
         set({ staffDoc: { ...d, uid }, isLoading: false });
+        if (d.fcmToken) {
+          lastSyncedTokenUid = uid;
+          lastSyncedToken = d.fcmToken;
+        }
         const isOnBreak =
           d.onBreak === true ||
           d.attendanceStatus === 'lunch' ||
@@ -491,7 +650,12 @@ export const useOpsStaffStore = create<OpsStaffState>((set, get) => ({
         if (d.onShift !== true || isOnBreak) {
           useWasherReminderStore.getState().dismissReminder();
         }
-        if (d.onShift === true && activeOrderUnsubs.size === 0 && (rawTasks.length > 0 || rawDeliveries.length > 0)) {
+        if (
+          shouldListenRiderTasks &&
+          d.onShift === true &&
+          activeOrderUnsubs.size === 0 &&
+          (rawTasks.length > 0 || rawDeliveries.length > 0)
+        ) {
           syncActiveOrderListeners(set);
         }
         if (!d.fcmToken) {
@@ -501,9 +665,18 @@ export const useOpsStaffStore = create<OpsStaffState>((set, get) => ({
       (err) => set({ error: String(err), isLoading: false })
     );
 
+    if (!shouldListenRiderTasks) {
+      set({ myTasks: [], myDeliveries: [] });
+      return;
+    }
+
     let isInitialTasks = true;
     unsubTasks = onSnapshot(
-      query(collection(db, 'ops_tasks'), where('assignee', '==', uid)),
+      query(
+        collection(db, 'ops_tasks'),
+        where('assignee', '==', uid),
+        where('status', 'in', ACTIVE_PICKUP_TASK_STATUSES)
+      ),
       (snap) => {
         const tasks: OpsTask[] = [];
         snap.forEach((docSnap) => {
@@ -528,10 +701,14 @@ export const useOpsStaffStore = create<OpsStaffState>((set, get) => ({
       (err) => set({ error: String(err), isLoading: false })
     );
 
-    // Listen for delivery tasks assigned to this rider
+    // Listen for active delivery tasks assigned to this rider
     let isInitialDeliveries = true;
     unsubDeliveries = onSnapshot(
-      query(collection(db, 'ops_delivery_tasks'), where('assignee', '==', uid)),
+      query(
+        collection(db, 'ops_delivery_tasks'),
+        where('assignee', '==', uid),
+        where('status', 'in', ACTIVE_DELIVERY_TASK_STATUSES)
+      ),
       (snap) => {
         const deliveries: DeliveryTask[] = [];
         snap.forEach((docSnap) => {
@@ -598,6 +775,86 @@ export const useOpsStaffStore = create<OpsStaffState>((set, get) => ({
     );
   },
 
+  applyOptimisticTaskPatch: (orderId, patch) => {
+    if (Platform.OS === 'android') {
+      try { Vibration.vibrate(15); } catch { /* ignore */ }
+    }
+    const prev = pendingTaskPatches.get(orderId);
+    if (prev) clearTimeout(prev.timer);
+
+    patchSeq += 1;
+    const opId = `task_${Date.now()}_${patchSeq}`;
+    const mergedPatch: Partial<OpsTask> = prev ? { ...prev.patch, ...patch } : { ...patch };
+    const timer = setTimeout(() => {
+      const current = pendingTaskPatches.get(orderId);
+      if (current && current.opId === opId) {
+        pendingTaskPatches.delete(orderId);
+        const merged = mergeTasksWithOrders();
+        set({ myTasks: merged.myTasks });
+      }
+    }, OPTIMISTIC_PATCH_TTL_MS);
+
+    pendingTaskPatches.set(orderId, {
+      opId,
+      patch: mergedPatch,
+      expiresAtMs: Date.now() + OPTIMISTIC_PATCH_TTL_MS,
+      timer,
+    });
+
+    const merged = mergeTasksWithOrders();
+    set({ myTasks: merged.myTasks });
+
+    return () => {
+      const current = pendingTaskPatches.get(orderId);
+      if (current && current.opId === opId) {
+        clearTimeout(current.timer);
+        pendingTaskPatches.delete(orderId);
+        const nextMerged = mergeTasksWithOrders();
+        set({ myTasks: nextMerged.myTasks });
+      }
+    };
+  },
+
+  applyOptimisticDeliveryPatch: (orderId, patch) => {
+    if (Platform.OS === 'android') {
+      try { Vibration.vibrate(15); } catch { /* ignore */ }
+    }
+    const prev = pendingDeliveryPatches.get(orderId);
+    if (prev) clearTimeout(prev.timer);
+
+    patchSeq += 1;
+    const opId = `del_${Date.now()}_${patchSeq}`;
+    const mergedPatch: Partial<DeliveryTask> = prev ? { ...prev.patch, ...patch } : { ...patch };
+    const timer = setTimeout(() => {
+      const current = pendingDeliveryPatches.get(orderId);
+      if (current && current.opId === opId) {
+        pendingDeliveryPatches.delete(orderId);
+        const merged = mergeTasksWithOrders();
+        set({ myDeliveries: merged.myDeliveries });
+      }
+    }, OPTIMISTIC_PATCH_TTL_MS);
+
+    pendingDeliveryPatches.set(orderId, {
+      opId,
+      patch: mergedPatch,
+      expiresAtMs: Date.now() + OPTIMISTIC_PATCH_TTL_MS,
+      timer,
+    });
+
+    const merged = mergeTasksWithOrders();
+    set({ myDeliveries: merged.myDeliveries });
+
+    return () => {
+      const current = pendingDeliveryPatches.get(orderId);
+      if (current && current.opId === opId) {
+        clearTimeout(current.timer);
+        pendingDeliveryPatches.delete(orderId);
+        const nextMerged = mergeTasksWithOrders();
+        set({ myDeliveries: nextMerged.myDeliveries });
+      }
+    };
+  },
+
   goOnShift: async (uid, role, phone, name, extra) => {
     primeAlerts();
     if (Platform.OS === 'android') {
@@ -605,12 +862,8 @@ export const useOpsStaffStore = create<OpsStaffState>((set, get) => ({
       (SpinzoOverlay as any).setOnBreak?.(false);
     }
 
-    let fcmToken: string | null = null;
-    try {
-      fcmToken = await syncFCMToken(uid);
-    } catch (e) {
-      console.warn('[opsStaff] FCM token retrieval notice:', e);
-    }
+    // Fire-and-forget FCM sync so shift clock-in is never blocked on native token IPC
+    syncFCMToken(uid).catch(() => {});
 
     try {
       await setDoc(
@@ -624,7 +877,6 @@ export const useOpsStaffStore = create<OpsStaffState>((set, get) => ({
           onBreak: false,
           attendanceStatus: 'working',
           shiftStartAt: new Date(),
-          ...(fcmToken ? { fcmToken } : {}),
           ...(extra || {}),
         },
         { merge: true }
@@ -693,7 +945,7 @@ export const useOpsStaffStore = create<OpsStaffState>((set, get) => ({
         activeHelperTask: deleteField(),
       });
     } catch (e) {
-      console.warn("Failed to clear active task", e);
+      console.warn('Failed to clear active task', e);
     }
   },
 
@@ -734,6 +986,9 @@ export const useOpsStaffStore = create<OpsStaffState>((set, get) => ({
       SpinzoOverlay.dismissOverlay();
     }
     activeInitializedUid = null;
+    activeShouldListenRiderTasks = null;
+    lastSyncedTokenUid = null;
+    lastSyncedToken = null;
     unsubStaff?.();
     unsubTasks?.();
     unsubDeliveries?.();
@@ -741,8 +996,8 @@ export const useOpsStaffStore = create<OpsStaffState>((set, get) => ({
     unsubTasks = null;
     unsubDeliveries = null;
     clearActiveOrderListeners(true);
+    clearPendingPatches();
     announcedTaskIds.clear();
-    stopAlarm();
     set({ staffDoc: null, myTasks: [], myDeliveries: [], isLoading: false, error: null });
   },
 }));

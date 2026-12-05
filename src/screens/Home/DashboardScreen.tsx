@@ -1,13 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { View, Text, TouchableOpacity, ScrollView, SafeAreaView, ActivityIndicator, Alert } from 'react-native';
+import { View, Text, TouchableOpacity, ScrollView, SafeAreaView, ActivityIndicator } from 'react-native';
 import { useAuthStore } from '../../store/authStore';
 import { useAttendanceStore, ShiftDoc } from '../../store/attendanceStore';
-import { Clock, Utensils, LogOut, MapPin, AlertCircle, AlertTriangle } from 'lucide-react-native';
+import { Utensils, LogOut, MapPin, AlertCircle, AlertTriangle } from 'lucide-react-native';
 import { QRScanner } from '../../components/QRScanner';
 import * as Location from 'expo-location';
 
-const STORE_LAT = 28.6139; // Replace with actual store coordinates
-const STORE_LNG = 77.2090;
+const HELPER_LUNCH_LIMIT_MS = 1.5 * 60 * 60 * 1000;
+const RIDER_LUNCH_LIMIT_MS = 2 * 60 * 60 * 1000;
+const SHORT_BREAK_LIMIT_MS = 10 * 60 * 1000;
 
 // Helper to format ms to HH:MM:SS
 const formatDuration = (ms: number) => {
@@ -32,7 +33,7 @@ const getWorkTime = (shift: ShiftDoc | null) => {
   return elapsed;
 };
 
-const LiveTimer = ({ shift }: { shift: ShiftDoc | null }) => {
+const LiveTimer = React.memo(function LiveTimer({ shift }: { shift: ShiftDoc | null }) {
   const [, setTick] = useState(0);
   useEffect(() => {
     if (!shift || shift.status === 'off') return;
@@ -41,75 +42,109 @@ const LiveTimer = ({ shift }: { shift: ShiftDoc | null }) => {
   }, [shift]);
 
   return <Text className="text-3xl font-bold text-gray-900">{formatDuration(getWorkTime(shift))}</Text>;
-};
+});
 
-// Lunch countdown component
-const LunchCountdown = () => {
-  const lunchRemainingMs = useAttendanceStore(s => s.lunchRemainingMs);
-  const lunchOverdue = useAttendanceStore(s => s.lunchOverdue);
-  const currentShift = useAttendanceStore(s => s.currentShift);
+// Self-contained 1s leaf countdown reading lunch startAt timestamp (DashboardScreen never re-renders 60x/min)
+const LunchCountdown = React.memo(function LunchCountdown() {
+  const lunchStartAt = useAttendanceStore(s => (s.currentShift?.lunch && !s.currentShift.lunch.endAt ? s.currentShift.lunch.startAt : null));
+  const activeRole = useAuthStore(s => s.activeRole);
+  const [now, setNow] = useState(() => Date.now());
 
-  if (!currentShift?.lunch || currentShift.lunch.endAt) return null;
+  useEffect(() => {
+    if (!lunchStartAt) return;
+    setNow(Date.now());
+    const interval = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [lunchStartAt]);
 
-  if (lunchOverdue) {
-    const overdueMs = Date.now() - (currentShift.lunch.startAt + 2 * 60 * 60 * 1000);
+  if (!lunchStartAt) return null;
+
+  const limitMs = activeRole === 'rider' ? RIDER_LUNCH_LIMIT_MS : HELPER_LUNCH_LIMIT_MS;
+  const remainingMs = limitMs - (now - lunchStartAt);
+
+  if (remainingMs <= 0) {
     return (
       <View className="items-center">
         <View className="flex-row items-center gap-2 mb-1">
           <AlertTriangle size={16} color="#ef4444" />
           <Text className="text-red-600 font-bold text-sm uppercase tracking-widest">Overdue</Text>
         </View>
-        <Text className="text-3xl font-bold text-red-600">+{formatDuration(overdueMs)}</Text>
+        <Text className="text-3xl font-bold text-red-600">+{formatDuration(-remainingMs)}</Text>
       </View>
     );
   }
 
-  const isWarning = lunchRemainingMs < 30 * 60 * 1000; // last 30 mins
+  const isWarning = remainingMs < 30 * 60 * 1000; // last 30 mins
   return (
     <View className="items-center">
       <Text className={`text-xs font-bold uppercase tracking-widest mb-1 ${isWarning ? 'text-orange-500' : 'text-purple-500'}`}>
         Time Remaining
       </Text>
       <Text className={`text-3xl font-bold ${isWarning ? 'text-orange-500' : 'text-purple-700'}`}>
-        {formatDuration(lunchRemainingMs)}
+        {formatDuration(remainingMs)}
       </Text>
     </View>
   );
-};
+});
 
-const ShortBreakCountdown = () => {
-  const { shortBreakRemainingMs, shortBreakOverdue } = useAttendanceStore();
+// Self-contained 1s leaf countdown reading active short-break startAt timestamp
+const ShortBreakCountdown = React.memo(function ShortBreakCountdown() {
+  const shortBreakStartAt = useAttendanceStore(s => {
+    const activeBreak = (s.currentShift?.shortBreaks || []).find(b => b.endAt === null);
+    return activeBreak ? activeBreak.startAt : null;
+  });
+  const [now, setNow] = useState(() => Date.now());
 
-  if (shortBreakOverdue) {
-    const overdueMs = (10 * 60 * 1000) - shortBreakRemainingMs; // using constant inline
+  useEffect(() => {
+    if (!shortBreakStartAt) return;
+    setNow(Date.now());
+    const interval = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [shortBreakStartAt]);
+
+  if (!shortBreakStartAt) return null;
+
+  const remainingMs = SHORT_BREAK_LIMIT_MS - (now - shortBreakStartAt);
+
+  if (remainingMs <= 0) {
     return (
       <View className="items-center">
         <View className="flex-row items-center gap-2 mb-1">
           <AlertCircle size={14} color="#ef4444" />
           <Text className="text-red-600 font-bold text-sm uppercase tracking-widest">Break Overdue</Text>
         </View>
-        <Text className="text-3xl font-bold text-red-600">+{formatDuration(overdueMs)}</Text>
+        <Text className="text-3xl font-bold text-red-600">+{formatDuration(-remainingMs)}</Text>
       </View>
     );
   }
 
-  const isWarning = shortBreakRemainingMs < 2 * 60 * 1000; // last 2 mins
+  const isWarning = remainingMs < 2 * 60 * 1000; // last 2 mins
   return (
     <View className="items-center">
       <Text className={`text-xs font-bold uppercase tracking-widest mb-1 ${isWarning ? 'text-orange-500' : 'text-blue-500'}`}>
         Break Remaining
       </Text>
       <Text className={`text-3xl font-bold ${isWarning ? 'text-orange-500' : 'text-blue-700'}`}>
-        {formatDuration(shortBreakRemainingMs)}
+        {formatDuration(remainingMs)}
       </Text>
     </View>
   );
-};
+});
 
 export const DashboardScreen = () => {
   const user = useAuthStore(state => state.user);
   const activeRole = useAuthStore(state => state.activeRole);
-  const { currentShift, status, shortBreakCount, initializeListener, clockIn, lunchOut, lunchIn, shortBreakOut, shortBreakIn, clockOut, isLoading } = useAttendanceStore();
+  const currentShift = useAttendanceStore(s => s.currentShift);
+  const status = useAttendanceStore(s => s.status);
+  const shortBreakCount = useAttendanceStore(s => s.shortBreakCount);
+  const isLoading = useAttendanceStore(s => s.isLoading);
+  const initializeListener = useAttendanceStore(s => s.initializeListener);
+  const clockIn = useAttendanceStore(s => s.clockIn);
+  const lunchOut = useAttendanceStore(s => s.lunchOut);
+  const lunchIn = useAttendanceStore(s => s.lunchIn);
+  const shortBreakOut = useAttendanceStore(s => s.shortBreakOut);
+  const shortBreakIn = useAttendanceStore(s => s.shortBreakIn);
+  const clockOut = useAttendanceStore(s => s.clockOut);
   
   const [showQR, setShowQR] = useState(false);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
@@ -117,27 +152,27 @@ export const DashboardScreen = () => {
 
   useEffect(() => {
     initializeListener();
-  }, []);
+  }, [initializeListener]);
 
   const handleActionRequest = async (action: string) => {
     setLocationError(null);
     setPendingAction(action);
     
     try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') {
+      const { status: permStatus } = await Location.requestForegroundPermissionsAsync();
+      if (permStatus !== 'granted') {
         setLocationError('Location permission is required for attendance.');
         setPendingAction(null);
         return;
       }
       setShowQR(true);
-    } catch (e) {
+    } catch {
       setLocationError('Error accessing location services.');
       setPendingAction(null);
     }
   };
 
-  const onQRScan = async (data: string) => {
+  const onQRScan = (data: string) => {
     const actionToRun = pendingAction;
     setShowQR(false);
     setPendingAction(null);
@@ -153,22 +188,7 @@ export const DashboardScreen = () => {
 
     // Support both SPNZ-STORE:<storeId> format and raw storeId
     const storeId = data.replace(/^SPNZ-STORE:/i, '').trim();
-
-    try {
-      // 5-second race on Android GPS lock with fallback to last-known cached location
-      await Promise.race([
-        Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Location timeout')), 5000))
-      ]).catch(async () => {
-        return await Location.getLastKnownPositionAsync();
-      });
-
-      executePendingAction(actionToRun, storeId);
-    } catch (e) {
-      console.error('Location error during attendance action:', e);
-      setLocationError('Failed to verify location. Please ensure GPS is enabled.');
-      Alert.alert('Location Error', 'Failed to verify location. Please ensure GPS is enabled and try again.');
-    }
+    executePendingAction(actionToRun, storeId);
   };
 
   const executePendingAction = (action: string, storeId: string) => {
@@ -334,15 +354,17 @@ export const DashboardScreen = () => {
         )}
       </ScrollView>
 
-      <QRScanner 
-        visible={showQR} 
-        onClose={() => {
-          setShowQR(false);
-          setPendingAction(null);
-        }} 
-        onScan={onQRScan}
-        actionType={pendingAction === 'clockIn' ? 'Login' : pendingAction === 'clockOut' ? 'Logout' : 'Attendance'} 
-      />
+      {showQR && (
+        <QRScanner 
+          visible={showQR} 
+          onClose={() => {
+            setShowQR(false);
+            setPendingAction(null);
+          }} 
+          onScan={onQRScan}
+          actionType={pendingAction === 'clockIn' ? 'Login' : pendingAction === 'clockOut' ? 'Logout' : 'Attendance'} 
+        />
+      )}
     </SafeAreaView>
   );
 };
