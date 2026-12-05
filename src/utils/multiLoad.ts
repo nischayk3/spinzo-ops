@@ -1,4 +1,5 @@
 import { OpsProcess, currentStep, isDone, stage, stepLabel } from './opsProcess';
+import type { LateStartSyncRecord } from './machineSync';
 
 export interface LoadVideoItem {
   url: string;
@@ -42,6 +43,7 @@ export interface LoadPipelineStage {
   startToCompleteMin?: number;
   detergentAddedAt?: unknown;
   softenerAddedAt?: unknown;
+  lateStartSync?: LateStartSyncRecord;
 }
 
 export interface LoadPipelineSection {
@@ -222,6 +224,7 @@ function buildStageFromRecord(
     startToCompleteMin: computedRunMin,
     detergentAddedAt: s?.detergentAddedAt,
     softenerAddedAt: s?.softenerAddedAt,
+    lateStartSync: s?.lateStartSync,
   };
 }
 
@@ -349,6 +352,7 @@ export function buildMultiLoadPipelines(orderProcesses: OpsProcess[]): LoadPipel
         startToCompleteMin: computedRunMin,
         detergentAddedAt: s?.detergentAddedAt,
         softenerAddedAt: s?.softenerAddedAt,
+        lateStartSync: s?.lateStartSync,
       };
     });
 

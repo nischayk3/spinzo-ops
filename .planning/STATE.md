@@ -9,10 +9,15 @@
 ## 1. Verification Baseline
 
 - **TypeScript (`npx tsc --noEmit`)**: PASS (0 errors)
-- **Unit Tests (`npm run test`)**: PASS (23 test files, 296/296 tests passing)
+- **Unit Tests (`npm run test`)**: PASS (24 test files, 303/303 tests passing)
 - **Cloud Functions (`node --check` + `node --test`)**: PASS (`ops/functions/index.js`, `ops/functions/dispatch.js`, 57/57 dispatch tests passing)
 
 ## 2. Recently Shipped Baseline
+
+- **Washer & Dryer Late-Start Timer Sync + Photo Proof + ₹50 Automatic Fine (`machineSync.ts`, `MachineTimerSyncModal.tsx`, `ops/functions/index.js`, `opsProcessStore.ts`, `optimisticOverlay.ts`, `StageNudgeModal.tsx`, `OrderDetailScreen.tsx`, `MultiLoadPipelineCard.tsx`, `ProcessingScreen.tsx`, `StaffAttendanceTable.tsx`, 7 new unit tests)**:
+  - **Helper Sync Flow (Wash 36m / Dry 40m)**: Added `"Already Running? Sync Machine Timer (₹50)"` directly beneath Start Washing/Drying in `OrderDetailScreen.tsx` and inside the 5-min `StageNudgeModal.tsx` popup; `MachineTimerSyncModal` lets helpers pick remaining minutes shown on the machine LED display (quick pills + stepper + live preview), capture a mandatory camera photo of the timer display, and optionally mark 3m detergent already added so softener (21m) and unload (30m lock / 36m wash / 40m dry) timers stay accurate.
+  - **Tamper-Proof Backend & Automatic ₹50 Fine (`ops/functions/index.js`)**: Extended `opsProcessingAsia` `startStep` to validate `remainingMinutes` + `displayPhotoUrl`, compute `effectiveStartedAt` clamped to `>= assignedAt`, preserve `lateStartSync` on both `ops_process` and aggregated order `stageTimings`/`loadTimings` (surviving delivery), and atomically increment `missedStartCount`, `missedStartFine` (+₹50), and `missedStartEvents` on `ops_attendance/{uid}/shifts/{todayIST}`.
+  - **Supervisor Monitoring**: Surfaces `Late Sync (-Xm · ₹50)` tags + tappable display-photo lightbox on `OrderDetailScreen`, `MultiLoadPipelineCard`, and Floor tab cards (`ProcessingScreen`), and rolls `missedStartFine` + `Nx Sync` count into `StaffAttendanceTable`.
 
 - **Field Feedback Fixes — Packaging Draft Persistence & Supervisor Multi-Load Full Staging (`packagingDraft.ts`, `packagingDraftStore.ts`, `PackagingVerification.tsx`, `multiLoad.ts`, `MultiLoadPipelineCard.tsx`, `OrderDetailScreen.tsx`, `FloorBoardScreen.tsx`, 10 new unit tests)**:
   - **Packaging Progress Persistence**: Added pure `src/utils/packagingDraft.ts` + AsyncStorage-backed Zustand store `src/store/packagingDraftStore.ts` (`spinzo-packaging-drafts-v1`, keyed by `processId` with `orderId` fallback) to persist wizard `step`, untag `scannedSeqs`, already-uploaded remote `photos`/`videoUrl`, and `bundles` across modal unmounts and new order assignment switches (even completing in-flight uploads after unmount); auto-resumes on return to `OrderDetailScreen` and clears only after `completePackaging` succeeds.

@@ -1,6 +1,6 @@
 import React, { useMemo, useState, useEffect, useRef } from 'react';
 import { View, Text, ScrollView, TouchableOpacity, TextInput, ActivityIndicator, KeyboardAvoidingView, Platform, Modal, Image } from 'react-native';
-import { X, Play, AlertCircle, AlertTriangle, MoreHorizontal, Calendar, Phone, MapPin, MessageCircle, UserPlus, Navigation, Undo2, Droplets, Sun, Check, Shirt, Camera, Clock, CheckCircle2, Eye, Lock, Pencil, Wind, ChevronDown, ChevronUp, Zap, Truck, KeyRound, Video } from 'lucide-react-native';
+import { X, Play, AlertCircle, AlertTriangle, MoreHorizontal, Calendar, Phone, MapPin, MessageCircle, UserPlus, Navigation, Undo2, Droplets, Sun, Check, Shirt, Camera, Clock, CheckCircle2, Eye, Lock, Pencil, Wind, ChevronDown, ChevronUp, Zap, Truck, KeyRound, Video, RefreshCw } from 'lucide-react-native';
 import { Linking, Alert } from 'react-native';
 import { QRScanner } from '../../components/QRScanner';
 import { EditOrderModal } from '../../components/EditOrderModal';
@@ -12,6 +12,12 @@ import { AssignHelperModal } from '../../components/Supervisor/AssignHelperModal
 import { ReturnDeliveryModal, ReturnDeliveryOptions } from '../../components/Supervisor/ReturnDeliveryModal';
 import { EmergencyOverrideModal } from '../../components/Supervisor/EmergencyOverrideModal';
 import { ResetMachineCycleModal } from '../../components/Supervisor/ResetMachineCycleModal';
+import { MachineTimerSyncModal } from '../../components/MachineTimerSyncModal';
+import {
+  formatLateSyncBadge,
+  LATE_START_FINE_AMOUNT,
+  MachineSyncStep,
+} from '../../utils/machineSync';
 import { useAuthStore } from '../../store/authStore';
 import { useOpsProcessStore, OpsProcessingResult } from '../../store/opsProcessStore';
 import { useOpsStaffStore } from '../../store/opsStaffStore';
@@ -525,6 +531,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
   const [showReturnDeliveryModal, setShowReturnDeliveryModal] = useState(false);
   const [showEmergencyOverrideModal, setShowEmergencyOverrideModal] = useState(false);
   const [showResetMachineModal, setShowResetMachineModal] = useState(false);
+  const [showMachineSyncModal, setShowMachineSyncModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [showDamageModal, setShowDamageModal] = useState(false);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
@@ -723,6 +730,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
         startToCompleteMin: computedRunMin,
         detergentAddedAt: s.detergentAddedAt,
         softenerAddedAt: s.softenerAddedAt,
+        lateStartSync: s.lateStartSync,
         skipped: false,
         reached: true,
       };
@@ -741,6 +749,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
             machineName: st?.machineName,
             detergentAddedAt: st?.detergentAddedAt,
             softenerAddedAt: st?.softenerAddedAt,
+            lateStartSync: st?.lateStartSync,
           };
         });
       if (activeOrDone.length > 0) return activeOrDone;
@@ -1535,24 +1544,60 @@ export function OrderDetailScreen({ route, navigation }: Props) {
                   </Text>
                 </View>
               ) : (
-                <TouchableOpacity
-                  onPress={handleStart}
-                  disabled={busy}
-                  className={`h-14 rounded-xl items-center justify-center flex-row ${busy ? 'bg-gray-200' : 'bg-orange-500'}`}
-                >
-                  {busy ? <ActivityIndicator color="#fff" /> : (
-                    <View className="flex-row items-center gap-2">
-                      {isMachineStep && <MachineIcon size={20} color="#fff" />}
-                      <Text className="text-white font-bold text-lg">
-                        {isMachineStep && machineBadge ? `Start ${stepLabel(cur)} (${machineBadge})` : `Start ${stepLabel(cur)}`}
+                <View>
+                  <TouchableOpacity
+                    onPress={handleStart}
+                    disabled={busy}
+                    className={`h-14 rounded-xl items-center justify-center flex-row ${busy ? 'bg-gray-200' : 'bg-orange-500'}`}
+                  >
+                    {busy ? <ActivityIndicator color="#fff" /> : (
+                      <View className="flex-row items-center gap-2">
+                        {isMachineStep && <MachineIcon size={20} color="#fff" />}
+                        <Text className="text-white font-bold text-lg">
+                          {isMachineStep && machineBadge ? `Start ${stepLabel(cur)} (${machineBadge})` : `Start ${stepLabel(cur)}`}
+                        </Text>
+                      </View>
+                    )}
+                  </TouchableOpacity>
+                  {isMachineStep && (
+                    <TouchableOpacity
+                      onPress={() => {
+                        silenceActiveAlerts();
+                        setShowMachineSyncModal(true);
+                      }}
+                      disabled={busy}
+                      className="mt-2.5 h-11 rounded-xl border border-amber-300 bg-amber-50 items-center justify-center flex-row gap-1.5"
+                    >
+                      <RefreshCw size={15} color="#b45309" />
+                      <Text className="text-amber-800 font-bold text-xs">
+                        Already Running? Sync Machine Timer (₹{LATE_START_FINE_AMOUNT} fine)
                       </Text>
-                    </View>
+                    </TouchableOpacity>
                   )}
-                </TouchableOpacity>
+                </View>
               )}
             </View>
           ) : (
             <View>
+              {isMachineStep && curStage?.lateStartSync && (
+                <View className="bg-rose-50 border border-rose-200 rounded-xl px-3 py-2 mb-3 flex-row items-center justify-between gap-2">
+                  <View className="flex-row items-center gap-1.5 flex-1">
+                    <AlertTriangle size={14} color="#e11d48" />
+                    <Text className="text-rose-800 font-bold text-xs flex-1">
+                      {formatLateSyncBadge(curStage.lateStartSync)}
+                    </Text>
+                  </View>
+                  {curStage.lateStartSync.displayPhotoUrl ? (
+                    <TouchableOpacity
+                      onPress={() => setPreviewImage(curStage.lateStartSync!.displayPhotoUrl)}
+                      className="bg-white border border-rose-200 px-2 py-1 rounded-lg flex-row items-center gap-1"
+                    >
+                      <Camera size={12} color="#e11d48" />
+                      <Text className="text-rose-700 font-bold text-[11px]">Display</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+              )}
               {cur === 'getting_washed' ? (
                 <WasherCycleMonitor
                   startedAt={curStage?.startedAt}
@@ -2597,6 +2642,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
             pipelines={multiLoadPipelines}
             selectedProcessId={selectedProcessId}
             onSelectLoad={setSelectedProcessId}
+            onViewSyncPhoto={setPreviewImage}
           />
         )}
 
@@ -2898,6 +2944,25 @@ export function OrderDetailScreen({ route, navigation }: Props) {
                                       <Text className="text-purple-700 text-[10px] font-bold">{event.machineName}</Text>
                                     </View>
                                   ) : null}
+                                  {(event as any).lateStartSync ? (
+                                    <TouchableOpacity
+                                      activeOpacity={(event as any).lateStartSync.displayPhotoUrl ? 0.75 : 1}
+                                      disabled={!(event as any).lateStartSync.displayPhotoUrl}
+                                      onPress={() => {
+                                        const url = (event as any).lateStartSync?.displayPhotoUrl;
+                                        if (url) setPreviewImage(url);
+                                      }}
+                                      className="bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full flex-row items-center gap-1"
+                                    >
+                                      <AlertTriangle size={10} color="#e11d48" />
+                                      <Text className="text-rose-700 text-[10px] font-bold">
+                                        {formatLateSyncBadge((event as any).lateStartSync)}
+                                      </Text>
+                                      {(event as any).lateStartSync.displayPhotoUrl ? (
+                                        <Camera size={10} color="#e11d48" />
+                                      ) : null}
+                                    </TouchableOpacity>
+                                  ) : null}
                                 </View>
                                 <View className="flex-row items-center gap-1.5">
                                   {typeof event.acceptToCompleteMin === 'number' && (
@@ -2972,6 +3037,25 @@ export function OrderDetailScreen({ route, navigation }: Props) {
                             <View className="bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full">
                               <Text className="text-purple-700 text-[10px] font-bold">{(event as any).machineName}</Text>
                             </View>
+                          ) : null}
+                          {(event as any).lateStartSync ? (
+                            <TouchableOpacity
+                              activeOpacity={(event as any).lateStartSync.displayPhotoUrl ? 0.75 : 1}
+                              disabled={!(event as any).lateStartSync.displayPhotoUrl}
+                              onPress={() => {
+                                const url = (event as any).lateStartSync?.displayPhotoUrl;
+                                if (url) setPreviewImage(url);
+                              }}
+                              className="bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full flex-row items-center gap-1"
+                            >
+                              <AlertTriangle size={10} color="#e11d48" />
+                              <Text className="text-rose-700 text-[10px] font-bold">
+                                {formatLateSyncBadge((event as any).lateStartSync)}
+                              </Text>
+                              {(event as any).lateStartSync.displayPhotoUrl ? (
+                                <Camera size={10} color="#e11d48" />
+                              ) : null}
+                            </TouchableOpacity>
                           ) : null}
                         </View>
                         <View className="flex-row items-center gap-1.5">
@@ -3175,6 +3259,28 @@ export function OrderDetailScreen({ route, navigation }: Props) {
             />
           )}
         </>
+      )}
+
+      {showMachineSyncModal && isCurrentMachineStep && cur && (
+        <MachineTimerSyncModal
+          visible={showMachineSyncModal}
+          step={cur as MachineSyncStep}
+          orderId={orderId}
+          processId={process?.id}
+          machineBadge={machineBadge}
+          assignedAt={curStage?.assignedAt}
+          onClose={() => setShowMachineSyncModal(false)}
+          onConfirmSync={async (syncOptions) => {
+            setActionError(null);
+            silenceActiveAlerts();
+            const res = await startStep(orderId, process?.id, syncOptions);
+            if (!res.ok && res.error !== 'already_started') {
+              const msg = (res as any).message || friendlyActionError(res.error);
+              setActionError(msg);
+              throw new Error(msg);
+            }
+          }}
+        />
       )}
 
 

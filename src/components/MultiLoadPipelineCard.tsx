@@ -1,13 +1,15 @@
 import React from 'react';
 import { View, Text, TouchableOpacity } from 'react-native';
-import { Check, Layers } from 'lucide-react-native';
+import { Check, Layers, AlertTriangle, Camera } from 'lucide-react-native';
 import { LoadPipelineSection } from '../utils/multiLoad';
+import { formatLateSyncBadge } from '../utils/machineSync';
 import { WorkflowSteps } from './WorkflowSteps';
 
 interface MultiLoadPipelineCardProps {
   pipelines: LoadPipelineSection[];
   selectedProcessId?: string | null;
   onSelectLoad?: (processId: string) => void;
+  onViewSyncPhoto?: (url: string) => void;
 }
 
 function formatStageTimestamp(ts: unknown): string {
@@ -36,6 +38,7 @@ export const MultiLoadPipelineCard = React.memo(function MultiLoadPipelineCard({
   pipelines,
   selectedProcessId,
   onSelectLoad,
+  onViewSyncPhoto,
 }: MultiLoadPipelineCardProps) {
   if (!pipelines || pipelines.length <= 1) return null;
 
@@ -182,6 +185,26 @@ export const MultiLoadPipelineCard = React.memo(function MultiLoadPipelineCard({
                                   {stg.machineName}
                                 </Text>
                               </View>
+                            ) : null}
+                            {stg.lateStartSync ? (
+                              <TouchableOpacity
+                                activeOpacity={stg.lateStartSync.displayPhotoUrl && onViewSyncPhoto ? 0.75 : 1}
+                                disabled={!stg.lateStartSync.displayPhotoUrl || !onViewSyncPhoto}
+                                onPress={() => {
+                                  if (stg.lateStartSync?.displayPhotoUrl && onViewSyncPhoto) {
+                                    onViewSyncPhoto(stg.lateStartSync.displayPhotoUrl);
+                                  }
+                                }}
+                                className="bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full flex-row items-center gap-1"
+                              >
+                                <AlertTriangle size={10} color="#e11d48" />
+                                <Text className="text-rose-700 text-[10px] font-bold">
+                                  {formatLateSyncBadge(stg.lateStartSync)}
+                                </Text>
+                                {stg.lateStartSync.displayPhotoUrl ? (
+                                  <Camera size={10} color="#e11d48" />
+                                ) : null}
+                              </TouchableOpacity>
                             ) : null}
                           </View>
 

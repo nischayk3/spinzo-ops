@@ -24,6 +24,12 @@ import { sortSplitProcesses } from '../utils/multiLoad';
 import { scheduleStageNudgeTimer, cancelStageNudgeTimer } from '../utils/systemNotifications';
 import { STAGE_NUDGE_RULES, toMillis } from '../utils/stageNudges';
 import {
+  computeSyncedStartTime,
+  isMachineSyncStep,
+  LATE_START_FINE_AMOUNT,
+  LateStartSyncRecord,
+} from '../utils/machineSync';
+import {
   OptimisticProcessPatch,
   DEFAULT_OPTIMISTIC_TTL_MS,
   applyProcessOverlays,
@@ -37,6 +43,12 @@ import {
   createSubmitTaggingOverlay,
   createCompletePackagingOverlay,
 } from '../utils/optimisticOverlay';
+
+export interface StartStepSyncOptions {
+  remainingMinutes: number;
+  displayPhotoUrl: string;
+  detergentAlreadyAdded?: boolean;
+}
 
 export type OpsProcessingResult =
   | { ok: true; currentIndex?: number; status?: string; step?: string; count?: number; labels?: GarmentLabel[]; seq?: number; registered?: number }
@@ -71,7 +83,7 @@ interface OpsProcessState {
   fetchProcessesForOrder: (orderId: string, force?: boolean) => Promise<OpsProcess[]>;
   claim: (orderId: string, tokenNumber?: string, userId?: string, vendorId?: string, helperId?: string) => Promise<OpsProcessingResult>;
   acceptStep: (orderId: string, processId?: string, userId?: string, vendorId?: string) => Promise<OpsProcessingResult>;
-  startStep: (orderId: string, processId?: string) => Promise<OpsProcessingResult>;
+  startStep: (orderId: string, processId?: string, syncOptions?: StartStepSyncOptions) => Promise<OpsProcessingResult>;
   completeStep: (orderId: string, processId?: string) => Promise<OpsProcessingResult>;
   completePackaging: (orderId: string, qualityMedia?: any, processId?: string, bundles?: number) => Promise<OpsProcessingResult>;
   printLabels: (orderId: string, garmentCount: number, processId?: string) => Promise<OpsProcessingResult>;
@@ -194,6 +206,7 @@ const callOps = () =>
       userId?: string;
       vendorId?: string;
       tokenNumber?: string;
+      lateStartSync?: StartStepSyncOptions;
     },
     OpsProcessingResult
   >(functions, 'opsProcessingAsia');
@@ -541,25 +554,84 @@ export const useOpsProcessStore = create<OpsProcessState>((set, get) => {
       }
     },
 
-    startStep: async (orderId, processId) => {
+    startStep: async (orderId, processId, syncOptions) => {
       const cleanOrderId = orderId.includes('__') ? orderId.split('__')[0] : orderId;
       const targetProcessId = processId || getProcessId(orderId) || cleanOrderId;
       const existingProc = get().processById[targetProcessId];
       const opId = nextOpId('startStep');
+      const nowMs = Date.now();
+
+      let optimisticStartedAtMs: number | undefined;
+      let optimisticLateSync: LateStartSyncRecord | undefined;
+      let optimisticDetergentAtMs: number | undefined;
 
       if (existingProc) {
+        const cur = currentStep(existingProc);
+        if (syncOptions && isMachineSyncStep(cur)) {
+          const prevStage = existingProc.stages?.[cur];
+          const rawAssigned = prevStage?.assignedAt as any;
+          const assignedAtMs = rawAssigned
+            ? (typeof rawAssigned.toMillis === 'function'
+                ? rawAssigned.toMillis()
+                : typeof rawAssigned.seconds === 'number'
+                  ? rawAssigned.seconds * 1000
+                  : typeof rawAssigned === 'number'
+                    ? rawAssigned
+                    : null)
+            : null;
+          const computed = computeSyncedStartTime({
+            step: cur,
+            remainingMin: syncOptions.remainingMinutes,
+            nowMs,
+            assignedAtMs,
+          });
+          if (computed.ok) {
+            optimisticStartedAtMs = computed.effectiveStartedAtMs;
+            optimisticLateSync = {
+              remainingMin: computed.remainingMin,
+              backdatedMin: computed.backdatedMin,
+              cycleDurationMin: computed.cycleDurationMin,
+              tappedAt: nowMs,
+              displayPhotoUrl: syncOptions.displayPhotoUrl,
+              fineAmount: LATE_START_FINE_AMOUNT,
+              fineAppliedTo: prevStage?.assignee || activeUid || undefined,
+              fineAppliedToName: prevStage?.assigneeName || undefined,
+            };
+            if (cur === 'getting_washed' && syncOptions.detergentAlreadyAdded) {
+              optimisticDetergentAtMs = Math.min(nowMs, computed.effectiveStartedAtMs + 3 * 60_000);
+            }
+          }
+        }
+
         applyOverlay(
           createStartStepOverlay({
             opId,
             process: existingProc,
             uid: activeUid || undefined,
+            nowMs,
+            startedAtMs: optimisticStartedAtMs,
+            lateStartSync: optimisticLateSync,
+            detergentAddedAtMs: optimisticDetergentAtMs,
             ttlMs: DEFAULT_OPTIMISTIC_TTL_MS,
           })
         );
       }
 
       try {
-        const res = await callOps()({ orderId: cleanOrderId, processId: targetProcessId, action: 'startStep' });
+        const res = await callOps()({
+          orderId: cleanOrderId,
+          processId: targetProcessId,
+          action: 'startStep',
+          ...(syncOptions
+            ? {
+                lateStartSync: {
+                  remainingMinutes: syncOptions.remainingMinutes,
+                  displayPhotoUrl: syncOptions.displayPhotoUrl,
+                  detergentAlreadyAdded: Boolean(syncOptions.detergentAlreadyAdded),
+                },
+              }
+            : {}),
+        });
         if (res.data?.ok) {
           const proc = get().processById[targetProcessId] || existingProc;
           const cur = proc ? currentStep(proc) : null;
@@ -567,12 +639,15 @@ export const useOpsProcessStore = create<OpsProcessState>((set, get) => {
             cancelStageNudgeTimer(targetProcessId || cleanOrderId, cur);
             const rule = STAGE_NUDGE_RULES[`${cur}_started`];
             if (rule) {
+              const delaySeconds = syncOptions
+                ? Math.max(60, Math.round(syncOptions.remainingMinutes * 60))
+                : Math.floor(rule.initialDelayMs / 1000);
               scheduleStageNudgeTimer({
                 orderId: cleanOrderId,
                 processId: targetProcessId || cleanOrderId,
                 step: cur,
                 phase: 'started',
-                delaySeconds: Math.floor(rule.initialDelayMs / 1000),
+                delaySeconds,
                 title: rule.title,
                 message: rule.message,
               });

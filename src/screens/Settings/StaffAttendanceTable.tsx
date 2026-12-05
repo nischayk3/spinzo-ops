@@ -377,7 +377,13 @@ export function StaffAttendanceTable() {
     const fee = isPresent ? (activeDoc?.fee || activeDoc?.dailyFee || target.defaultFee) : 0;
 
     // Fines
-    const finesTotal = (shift?.lateFine || 0) + (shift?.lunchOvertimeFine || 0) + (shift?.earlyLogoutFine || 0);
+    const missedStartCount = shift?.missedStartCount || 0;
+    const missedStartFine = shift?.missedStartFine || 0;
+    const finesTotal =
+      (shift?.lateFine || 0) +
+      (shift?.lunchOvertimeFine || 0) +
+      (shift?.earlyLogoutFine || 0) +
+      missedStartFine;
 
     // Remark
     let remarkText = 'Absent';
@@ -427,6 +433,8 @@ export function StaffAttendanceTable() {
       logoutTime,
       fee,
       finesTotal,
+      missedStartCount,
+      missedStartFine,
       isPresent,
       remarkText,
       badgeBg,
@@ -643,10 +651,17 @@ export function StaffAttendanceTable() {
                   {/* 7. FINES */}
                   <View className="w-[62px] pr-1.5">
                     {row.finesTotal > 0 ? (
-                      <View className="bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded-md self-start">
-                        <Text className="text-[10px] font-black text-rose-700" numberOfLines={1}>
-                          ₹{row.finesTotal}
-                        </Text>
+                      <View>
+                        <View className="bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded-md self-start">
+                          <Text className="text-[10px] font-black text-rose-700" numberOfLines={1}>
+                            ₹{row.finesTotal}
+                          </Text>
+                        </View>
+                        {row.missedStartCount > 0 && (
+                          <Text className="text-[9px] font-bold text-rose-600 mt-0.5" numberOfLines={1}>
+                            {row.missedStartCount}x Sync
+                          </Text>
+                        )}
                       </View>
                     ) : (
                       <Text className="text-[11px] font-semibold text-gray-400">—</Text>

@@ -1188,6 +1188,7 @@ function buildAggregatedOrderOpsFields(siblingDocs, now = TS()) {
           ...(typeof s.startToCompleteMin === 'number' ? { startToCompleteMin: s.startToCompleteMin } : {}),
           ...(s.detergentAddedAt ? { detergentAddedAt: s.detergentAddedAt } : {}),
           ...(s.softenerAddedAt ? { softenerAddedAt: s.softenerAddedAt } : {}),
+          ...(s.lateStartSync ? { lateStartSync: s.lateStartSync } : {}),
           ...(s.qualityProof?.bundles ? { bundles: s.qualityProof.bundles } : {}),
         };
         if (Object.keys(cleanStage).length > 0) {
@@ -3220,6 +3221,30 @@ async function handleOpsProcessing(request) {
 
     if (stage && stage.startedAt) return { ok: true, status: 'already_started', step };
 
+    const lateStartSyncInput = data.lateStartSync && typeof data.lateStartSync === 'object' ? data.lateStartSync : null;
+    let parsedSync = null;
+    if (lateStartSyncInput) {
+      if (step !== 'getting_washed' && step !== 'getting_dried') {
+        return { ok: false, error: 'sync_not_supported', message: 'Timer sync is only available for washing and drying.' };
+      }
+      const cycleDurationMin = step === 'getting_washed' ? 36 : 40;
+      const remainingMin = Math.round(Number(lateStartSyncInput.remainingMinutes));
+      if (!Number.isFinite(remainingMin) || remainingMin < 1 || remainingMin >= cycleDurationMin) {
+        return { ok: false, error: 'invalid_remaining_minutes', message: `Remaining minutes must be between 1 and ${cycleDurationMin - 1}.` };
+      }
+      const displayPhotoUrl = typeof lateStartSyncInput.displayPhotoUrl === 'string' ? lateStartSyncInput.displayPhotoUrl.trim() : '';
+      if (!displayPhotoUrl) {
+        return { ok: false, error: 'display_photo_required', message: 'Please capture a photo of the machine timer display.' };
+      }
+      parsedSync = {
+        cycleDurationMin,
+        remainingMin,
+        displayPhotoUrl,
+        detergentAlreadyAdded: Boolean(lateStartSyncInput.detergentAlreadyAdded),
+        fineAmount: 50,
+      };
+    }
+
     const staffSnap = callerStaffSnap || await db.doc(`ops_staff/${auth.uid}`).get();
     const staffData = staffSnap.exists ? staffSnap.data() : null;
     const name = staffData ? (staffData.name || '') : '';
@@ -3249,13 +3274,20 @@ async function handleOpsProcessing(request) {
           if (!canCoverBreak) return { ok: false, error: 'already_claimed' };
         }
 
-        // Parallelize order status check + machine capacity guard reads before writes
+        const fineTargetUid = (s && s.assignee) || auth.uid;
+        const fineTargetName = (s && s.assignee) ? (s.assigneeName || '') : name;
+        const nowMs = now.toMillis();
+        const todayIstStr = new Date(nowMs + (5.5 * 3600 * 1000)).toISOString().split('T')[0];
+        const fineShiftRef = parsedSync ? db.doc(`ops_attendance/${fineTargetUid}/shifts/${todayIstStr}`) : null;
+
+        // Parallelize order status check + machine capacity guard + attendance shift reads before writes
         const needsOrderCheck = isProductionStep(step);
         const needsCapacityCheck = ['getting_washed', 'getting_dried', 'getting_ironed'].includes(step);
-        const [orderFreshSnap, resSnap, activeSnap] = await Promise.all([
+        const [orderFreshSnap, resSnap, activeSnap, fineShiftSnap] = await Promise.all([
           needsOrderCheck ? tx.get(orderRef) : Promise.resolve(null),
           needsCapacityCheck ? tx.get(db.doc('config/storeResources')) : Promise.resolve(null),
           needsCapacityCheck ? tx.get(db.collection('ops_process').where('status', '==', step)) : Promise.resolve(null),
+          fineShiftRef ? tx.get(fineShiftRef) : Promise.resolve(null),
         ]);
 
         if (needsOrderCheck && orderFreshSnap && orderFreshSnap.exists) {
@@ -3293,20 +3325,79 @@ async function handleOpsProcessing(request) {
           }
         }
 
+        let effectiveStartedAt = now;
+        let lateStartSyncRecord = null;
+        let syncedDetergentAt = null;
+
+        if (parsedSync) {
+          const rawElapsedMin = parsedSync.cycleDurationMin - parsedSync.remainingMin;
+          let effectiveStartedAtMs = nowMs - rawElapsedMin * 60000;
+          const assignedAtMs = s && s.assignedAt
+            ? (typeof s.assignedAt.toMillis === 'function' ? s.assignedAt.toMillis() : new Date(s.assignedAt).getTime())
+            : 0;
+          if (assignedAtMs > 0 && assignedAtMs <= nowMs && effectiveStartedAtMs < assignedAtMs) {
+            effectiveStartedAtMs = assignedAtMs;
+          }
+          const backdatedMin = Math.max(1, Math.round((nowMs - effectiveStartedAtMs) / 60000));
+          effectiveStartedAt = admin.firestore.Timestamp.fromMillis(effectiveStartedAtMs);
+          lateStartSyncRecord = {
+            remainingMin: parsedSync.remainingMin,
+            backdatedMin,
+            cycleDurationMin: parsedSync.cycleDurationMin,
+            tappedAt: now,
+            displayPhotoUrl: parsedSync.displayPhotoUrl,
+            fineAmount: parsedSync.fineAmount,
+            fineAppliedTo: fineTargetUid,
+            fineAppliedToName: fineTargetName,
+          };
+          if (step === 'getting_washed' && parsedSync.detergentAlreadyAdded && !(s && s.detergentAddedAt)) {
+            syncedDetergentAt = admin.firestore.Timestamp.fromMillis(Math.min(nowMs, effectiveStartedAtMs + 3 * 60000));
+          }
+        }
+
         // Keep the existing owner (a supervisor pressing Start for a helper must not steal it).
         tx.update(processRef, {
           stages: {
             ...(fresh.stages || {}),
             [step]: {
               ...(s || {}),
-              assignee: (s && s.assignee) || auth.uid,
-              assigneeName: (s && s.assignee) ? (s.assigneeName || '') : name,
+              assignee: fineTargetUid,
+              assigneeName: fineTargetName,
               acceptedAt: (s && s.acceptedAt) || now,
               queuedAt: s?.queuedAt || now,
-              startedAt: now,
+              startedAt: effectiveStartedAt,
+              ...(lateStartSyncRecord ? { lateStartSync: lateStartSyncRecord } : {}),
+              ...(syncedDetergentAt ? { detergentAddedAt: syncedDetergentAt } : {}),
             },
           },
         });
+
+        // Atomically record ₹50 late-start fine on the helper's shift attendance doc
+        if (parsedSync && fineShiftRef && lateStartSyncRecord) {
+          const prevShift = fineShiftSnap && fineShiftSnap.exists ? fineShiftSnap.data() : {};
+          const prevCount = Number(prevShift.missedStartCount || 0);
+          const prevFine = Number(prevShift.missedStartFine || 0);
+          const prevEvents = Array.isArray(prevShift.missedStartEvents) ? prevShift.missedStartEvents : [];
+          tx.set(fineShiftRef, {
+            staffId: fineTargetUid,
+            date: todayIstStr,
+            missedStartCount: prevCount + 1,
+            missedStartFine: prevFine + parsedSync.fineAmount,
+            missedStartEvents: [
+              ...prevEvents,
+              {
+                orderId: realOrderId,
+                processId: processRef.id,
+                step,
+                remainingMin: lateStartSyncRecord.remainingMin,
+                backdatedMin: lateStartSyncRecord.backdatedMin,
+                displayPhotoUrl: lateStartSyncRecord.displayPhotoUrl,
+                fineAmount: parsedSync.fineAmount,
+                at: nowMs,
+              },
+            ],
+          }, { merge: true });
+        }
 
         // Free helper active hands-on task atomically when machine cycle starts
         if (shouldClearActiveTask) {
@@ -3321,7 +3412,11 @@ async function handleOpsProcessing(request) {
           tx.set(orderRef, updateData, { merge: true });
           tx.set(db.doc(`vendors/${vendorId}/orders/${realOrderId}`), updateData, { merge: true });
         }
-        return { ok: true, step };
+        return {
+          ok: true,
+          step,
+          ...(lateStartSyncRecord ? { lateStartSync: lateStartSyncRecord } : {}),
+        };
       });
 
       // Queue draining after startedAt transition is handled asynchronously by onOpsProcessUpdated trigger.
@@ -3463,6 +3558,7 @@ async function handleOpsProcessing(request) {
           acceptToCompleteMin,
           startToCompleteMin,
           durationMs,
+          ...(stage.lateStartSync ? { lateStartSync: stage.lateStartSync } : {}),
           dateKey: todayStr,
           createdAt: completedAt,
         }, { merge: true });

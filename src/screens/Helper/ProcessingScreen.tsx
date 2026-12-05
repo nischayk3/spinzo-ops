@@ -481,6 +481,21 @@ const ProcessCard = React.memo(function ProcessCard({
                 </Text>
               </View>
             )}
+
+            {(() => {
+              const syncStage =
+                curStage?.lateStartSync ||
+                p?.stages?.getting_washed?.lateStartSync ||
+                p?.stages?.getting_dried?.lateStartSync;
+              if (!syncStage) return null;
+              return (
+                <View className="flex-row items-center bg-rose-50 px-2 py-1 rounded-full border border-rose-200">
+                  <Text className="text-rose-700 font-bold text-[10px]">
+                    ⏱ Late Sync · ₹{syncStage.fineAmount || 50}
+                  </Text>
+                </View>
+              );
+            })()}
           </View>
 
           {/* Right Action / Live Clock */}

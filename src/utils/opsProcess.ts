@@ -1,3 +1,5 @@
+import type { LateStartSyncRecord } from './machineSync';
+
 export interface StageRecord {
   assignee?: string;
   assigneeName?: string;
@@ -14,6 +16,7 @@ export interface StageRecord {
   machineName?: string;
   queuedAt?: unknown;
   nudge?: any;
+  lateStartSync?: LateStartSyncRecord;
   qualityProof?: {
     photos?: string[];
     videoUrl?: string | null;

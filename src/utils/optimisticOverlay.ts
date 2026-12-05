@@ -1,4 +1,5 @@
 import { OpsProcess, currentStep, isMachineStep } from './opsProcess';
+import type { LateStartSyncRecord } from './machineSync';
 
 export type OptimisticActionType =
   | 'claim'
@@ -178,9 +179,13 @@ export function createStartStepOverlay(params: {
   uid?: string;
   userName?: string;
   nowMs?: number;
+  startedAtMs?: number;
+  lateStartSync?: LateStartSyncRecord;
+  detergentAddedAtMs?: number;
   ttlMs?: number;
 }): OptimisticProcessPatch {
   const nowMs = params.nowMs ?? Date.now();
+  const effectiveStartedAtMs = params.startedAtMs ?? nowMs;
   const ttlMs = params.ttlMs ?? DEFAULT_OPTIMISTIC_TTL_MS;
   const step = currentStep(params.process) || params.process.status;
 
@@ -203,7 +208,11 @@ export function createStartStepOverlay(params: {
             ...(params.uid && !prevStage.assignee ? { assignee: params.uid } : {}),
             ...(params.userName && !prevStage.assigneeName ? { assigneeName: params.userName } : {}),
             acceptedAt: prevStage.acceptedAt ?? nowMs,
-            startedAt: prevStage.startedAt ?? nowMs,
+            startedAt: prevStage.startedAt ?? effectiveStartedAtMs,
+            ...(params.lateStartSync ? { lateStartSync: params.lateStartSync } : {}),
+            ...(params.detergentAddedAtMs && !prevStage.detergentAddedAt
+              ? { detergentAddedAt: params.detergentAddedAtMs }
+              : {}),
           },
         },
       };

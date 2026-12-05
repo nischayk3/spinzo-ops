@@ -2,7 +2,9 @@ import React, { useState, useEffect, useRef } from 'react';
 import { View, Text, Modal, TouchableOpacity, Alert, Platform, AppState } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import { Clock, Play, CheckCircle, X, ExternalLink } from 'lucide-react-native';
+import { Clock, Play, CheckCircle, X, ExternalLink, RefreshCw } from 'lucide-react-native';
+import { MachineTimerSyncModal } from './MachineTimerSyncModal';
+import { MachineSyncStep, LATE_START_FINE_AMOUNT } from '../utils/machineSync';
 import { useOpsProcessStore } from '../store/opsProcessStore';
 import { useOrderFeedStore } from '../store/orderFeedStore';
 import { useAuthStore } from '../store/authStore';
@@ -37,6 +39,13 @@ export function StageNudgeModal({ suppressed = false, onActiveChange }: StageNud
   const startStep = useOpsProcessStore(s => s.startStep);
   const completeStep = useOpsProcessStore(s => s.completeStep);
   const [activeNudge, setActiveNudge] = useState<ActiveStageNudge | null>(null);
+  const [syncTarget, setSyncTarget] = useState<{
+    orderId: string;
+    processId: string;
+    step: MachineSyncStep;
+    machineBadge?: string | null;
+    assignedAt?: unknown;
+  } | null>(null);
   const wasAlertingRef = useRef(false);
   const lastAlertedKeyRef = useRef<string>('');
 
@@ -199,7 +208,27 @@ export function StageNudgeModal({ suppressed = false, onActiveChange }: StageNud
     };
   }, []);
 
-  if (!effectiveNudge) return null;
+  if (!effectiveNudge) {
+    if (!syncTarget) return null;
+    return (
+      <MachineTimerSyncModal
+        visible={true}
+        step={syncTarget.step}
+        orderId={syncTarget.orderId}
+        processId={syncTarget.processId}
+        machineBadge={syncTarget.machineBadge}
+        assignedAt={syncTarget.assignedAt}
+        onClose={() => setSyncTarget(null)}
+        onConfirmSync={async (syncOptions) => {
+          const res = await startStep(syncTarget.orderId, syncTarget.processId, syncOptions);
+          if (!res?.ok && res?.error && !['already_started', 'invalid_state'].includes(res.error)) {
+            throw new Error((res as any).message || res.error || 'Failed to sync timer');
+          }
+          setSyncTarget(null);
+        }}
+      />
+    );
+  }
 
   const handleDismiss = () => {
     silenceIfActive();
@@ -278,6 +307,27 @@ export function StageNudgeModal({ suppressed = false, onActiveChange }: StageNud
   };
 
   const isComplete = effectiveNudge.phase === 'started';
+  const canLateSync =
+    effectiveNudge.phase === 'accepted' &&
+    (effectiveNudge.step === 'getting_washed' || effectiveNudge.step === 'getting_dried');
+
+  const handleOpenSync = () => {
+    if (!canLateSync) return;
+    const current = effectiveNudge;
+    silenceIfActive();
+    wasAlertingRef.current = false;
+    lastAlertedKeyRef.current = '';
+    recordLocalSnooze(`${current.processId || current.orderId}_${current.step}_${current.phase}`);
+    const stageData = matchedProcess?.stages?.[current.step];
+    setSyncTarget({
+      orderId: current.orderId,
+      processId: current.processId,
+      step: current.step as MachineSyncStep,
+      machineBadge: stageData?.machineName || null,
+      assignedAt: stageData?.assignedAt,
+    });
+    setActiveNudge(null);
+  };
 
   return (
     <Modal visible={true} transparent={true} animationType="fade">
@@ -329,6 +379,18 @@ export function StageNudgeModal({ suppressed = false, onActiveChange }: StageNud
               )}
               <Text className="text-white font-bold text-base">{effectiveNudge.actionLabel}</Text>
             </TouchableOpacity>
+
+            {canLateSync && (
+              <TouchableOpacity
+                onPress={handleOpenSync}
+                className="h-11 rounded-xl bg-amber-500/15 border border-amber-500/40 flex-row items-center justify-center gap-2"
+              >
+                <RefreshCw size={15} color="#f59e0b" />
+                <Text className="text-amber-400 font-bold text-sm">
+                  Already Running? Sync Timer (₹{LATE_START_FINE_AMOUNT})
+                </Text>
+              </TouchableOpacity>
+            )}
 
             <TouchableOpacity
               onPress={handleSnooze}

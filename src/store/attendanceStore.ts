@@ -22,6 +22,17 @@ export interface ShortBreak {
   endAt: number | null;
 }
 
+export interface MissedStartEvent {
+  orderId: string;
+  processId: string;
+  step: 'getting_washed' | 'getting_dried';
+  remainingMin: number;
+  backdatedMin: number;
+  displayPhotoUrl: string;
+  fineAmount: number;
+  at: number;
+}
+
 export interface ShiftDoc {
   staffId: string;
   date: string; // YYYY-MM-DD
@@ -37,6 +48,9 @@ export interface ShiftDoc {
   lateFine?: number;       // ₹50 if login after 8:30 AM
   lunchOvertimeFine?: number; // ₹50 if lunch > limit
   earlyLogoutFine?: number;  // ₹50 if logout before 10 PM
+  missedStartCount?: number; // count of late-synced washer/dryer starts
+  missedStartFine?: number;  // ₹50 per late-synced washer/dryer start
+  missedStartEvents?: MissedStartEvent[];
 }
 
 const HELPER_LUNCH_LIMIT_MS = 1.5 * 60 * 60 * 1000; // 1.5 hours for helpers
