@@ -111,8 +111,11 @@ const orderFromDoc = (d: any): FeedOrder => {
     garmentCount: data.opsDetails?.garmentCount ?? data.garmentCount,
     qualityPhotos: data.opsDetails?.qualityPhotos ?? data.qualityPhotos ?? data.qualityProof ?? data.packagingPhotos,
     packagingPhotos: data.opsDetails?.packagingPhotos ?? data.packagingPhotos ?? data.qualityProof,
+    packagingVideos: data.opsDetails?.packagingVideos ?? data.packagingVideos,
     packagingProof: data.opsDetails?.packagingProof ?? data.packagingProof,
     proofUrl: data.proofUrl || data.deliveryProofUrl,
+    loadCount: data.loadCount ?? data.opsDetails?.loadCount,
+    loadTimings: data.opsDetails?.loadTimings ?? data.loadTimings,
     stageTimings: data.opsDetails?.stageTimings ?? data.stageTimings,
     opsDetails: data.opsDetails,
   };

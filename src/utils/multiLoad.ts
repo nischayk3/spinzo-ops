@@ -71,6 +71,180 @@ const DEFAULT_FALLBACK_STEPS = [
   'packaging',
 ];
 
+const CANONICAL_STAGE_ORDER = [
+  'tagging',
+  'prestain',
+  'getting_washed',
+  'getting_dried',
+  'getting_ironed',
+  'packaging',
+];
+
+function canonicalizeStepKey(key: string): string {
+  if (key === 'wash' || key === 'washing') return 'getting_washed';
+  if (key === 'dry' || key === 'drying') return 'getting_dried';
+  if (key === 'iron' || key === 'ironing') return 'getting_ironed';
+  return key;
+}
+
+function toTimestampMs(ts: unknown): number | null {
+  if (ts == null) return null;
+  if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) return ts;
+  const anyTs = ts as any;
+  if (typeof anyTs?.toMillis === 'function') {
+    const ms = anyTs.toMillis();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof anyTs?.seconds === 'number' && Number.isFinite(anyTs.seconds)) {
+    return anyTs.seconds * 1000;
+  }
+  if (typeof anyTs?._seconds === 'number' && Number.isFinite(anyTs._seconds)) {
+    return anyTs._seconds * 1000;
+  }
+  if (ts instanceof Date) {
+    const ms = ts.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof ts === 'string' && ts.trim()) {
+    const ms = Date.parse(ts);
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  return null;
+}
+
+function extractRawLoadTimings(order: any): Array<Record<string, any>> {
+  const safeOrder = order && typeof order === 'object' ? order : {};
+  const opsDetails =
+    safeOrder.opsDetails && typeof safeOrder.opsDetails === 'object' ? safeOrder.opsDetails : {};
+
+  const candidates = [safeOrder.loadTimings, opsDetails.loadTimings];
+  for (const src of candidates) {
+    if (Array.isArray(src) && src.length > 0) {
+      return src.filter((entry) => entry && typeof entry === 'object');
+    }
+    if (src && typeof src === 'object' && !Array.isArray(src)) {
+      const entries = Object.entries(src).filter(([, val]) => val && typeof val === 'object');
+      if (entries.length > 0) {
+        return entries.map(([key, val]) => {
+          const obj = val as Record<string, any>;
+          return {
+            ...obj,
+            processId:
+              typeof obj.processId === 'string' && obj.processId.trim()
+                ? obj.processId.trim()
+                : key,
+          };
+        });
+      }
+    }
+  }
+  return [];
+}
+
+function normalizeStagesMap(rawStages: unknown): Record<string, Record<string, any>> {
+  if (!rawStages || typeof rawStages !== 'object') return {};
+  const normalized: Record<string, Record<string, any>> = {};
+  for (const [rawKey, val] of Object.entries(rawStages as Record<string, any>)) {
+    if (!val || typeof val !== 'object') continue;
+    const key = canonicalizeStepKey(rawKey);
+    normalized[key] = { ...(normalized[key] || {}), ...val };
+  }
+  return normalized;
+}
+
+function stageHasAnyActivity(s: Record<string, any> | undefined): boolean {
+  if (!s || typeof s !== 'object') return false;
+  return Boolean(
+    s.completedAt ||
+      s.startedAt ||
+      s.acceptedAt ||
+      s.queuedAt ||
+      s.assignedAt ||
+      s.assignee ||
+      s.assigneeName ||
+      s.machineName ||
+      typeof s.durationMs === 'number' ||
+      typeof s.startToCompleteMin === 'number' ||
+      typeof s.acceptToCompleteMin === 'number'
+  );
+}
+
+function buildStageFromRecord(
+  step: string,
+  s: Record<string, any> | undefined,
+  orderIsCompleted: boolean
+): LoadPipelineStage {
+  const startedMs = toTimestampMs(s?.startedAt);
+  const acceptedMs = toTimestampMs(s?.acceptedAt);
+  const completedMs = toTimestampMs(s?.completedAt);
+
+  const computedDurationMs =
+    typeof s?.durationMs === 'number' && Number.isFinite(s.durationMs) && s.durationMs >= 0
+      ? s.durationMs
+      : startedMs !== null && completedMs !== null && completedMs >= startedMs
+        ? completedMs - startedMs
+        : undefined;
+
+  const computedRunMin =
+    typeof s?.startToCompleteMin === 'number' && Number.isFinite(s.startToCompleteMin)
+      ? s.startToCompleteMin
+      : typeof computedDurationMs === 'number' && computedDurationMs > 0
+        ? Math.round(computedDurationMs / 60000)
+        : undefined;
+
+  const computedTotalMin =
+    typeof s?.acceptToCompleteMin === 'number' && Number.isFinite(s.acceptToCompleteMin)
+      ? s.acceptToCompleteMin
+      : acceptedMs !== null && completedMs !== null && completedMs >= acceptedMs
+        ? Math.round((completedMs - acceptedMs) / 60000)
+        : undefined;
+
+  let state: LoadStageState = 'pending';
+  if (Boolean(s?.completedAt) || orderIsCompleted) {
+    state = 'done';
+  } else if (Boolean(s?.startedAt || s?.acceptedAt || s?.assignee || s?.assigneeName)) {
+    state = 'active';
+  }
+
+  return {
+    step,
+    label: stepLabel(step),
+    state,
+    assignee: s?.assignee,
+    assigneeName: s?.assigneeName,
+    machineName: s?.machineName,
+    queuedAt: s?.queuedAt,
+    acceptedAt: s?.acceptedAt,
+    startedAt: s?.startedAt,
+    completedAt: s?.completedAt,
+    durationMs: computedDurationMs,
+    acceptToCompleteMin: computedTotalMin,
+    startToCompleteMin: computedRunMin,
+    detergentAddedAt: s?.detergentAddedAt,
+    softenerAddedAt: s?.softenerAddedAt,
+  };
+}
+
+function resolveSectionSteps(
+  explicitSteps: unknown,
+  normalizedStages: Record<string, Record<string, any>>
+): string[] {
+  if (Array.isArray(explicitSteps) && explicitSteps.length > 0) {
+    return explicitSteps
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .map(canonicalizeStepKey);
+  }
+  const activeKeys = Object.keys(normalizedStages).filter((k) =>
+    stageHasAnyActivity(normalizedStages[k])
+  );
+  if (activeKeys.length === 0) return DEFAULT_FALLBACK_STEPS;
+  const ordered = CANONICAL_STAGE_ORDER.filter((step) => activeKeys.includes(step));
+  for (const key of activeKeys) {
+    if (!ordered.includes(key)) ordered.push(key);
+  }
+  return ordered;
+}
+
 /**
  * Resolves the parent order ID for any ops_process document (single or split load).
  */
@@ -197,6 +371,159 @@ export function buildMultiLoadPipelines(orderProcesses: OpsProcess[]): LoadPipel
       stages,
     };
   });
+}
+
+/**
+ * Pure fallback helper that reconstructs per-load pipelines (Load 1/N..N/N with stage
+ * status, assigneeName, machineName, timestamps, and durations) directly from an order
+ * document's `loadTimings` / `opsDetails.loadTimings` / `stageTimings` / `opsDetails.stageTimings`
+ * when `ops_process` documents are unavailable (e.g. legacy historical/delivered orders).
+ */
+export function buildPipelinesFromOrderTimings(order: any): LoadPipelineSection[] {
+  if (!order || typeof order !== 'object') return [];
+
+  const opsDetails = order.opsDetails && typeof order.opsDetails === 'object' ? order.opsDetails : {};
+  const defaultOrderId = String(order.id || order.orderId || 'order');
+  const statusStr = String(order.status || '').toLowerCase();
+  const orderIsCompleted =
+    statusStr === 'ready' || statusStr === 'out_for_delivery' || statusStr === 'delivered';
+
+  const rawLoads = extractRawLoadTimings(order);
+  if (rawLoads.length > 0) {
+    const indexed = rawLoads
+      .map((sec, idx) => ({
+        sec,
+        loadIndex: inferLoadIndex(
+          { id: sec.processId, loadIndex: sec.loadIndex },
+          idx + 1
+        ),
+        originalIdx: idx,
+      }))
+      .sort((a, b) => a.loadIndex - b.loadIndex || a.originalIdx - b.originalIdx);
+
+    const declaredMax = indexed.reduce((max, item) => {
+      const lc = toFiniteNumber(item.sec.loadCount) ?? toFiniteNumber(item.sec.siblingCount) ?? 0;
+      return Math.max(max, lc);
+    }, 0);
+    const loadCount = Math.max(
+      indexed.length,
+      declaredMax,
+      toFiniteNumber(order.loadCount) ?? 0,
+      toFiniteNumber(opsDetails.loadCount) ?? 0,
+      1
+    );
+
+    return indexed.map(({ sec, loadIndex }) => {
+      const processId = String(sec.processId || `${defaultOrderId}__${loadIndex}`);
+      const normalizedStages = normalizeStagesMap(sec.stages);
+      const steps = resolveSectionSteps(sec.steps, normalizedStages);
+      const stages = steps.map((step) =>
+        buildStageFromRecord(step, normalizedStages[step], orderIsCompleted)
+      );
+
+      const firstIncompleteIdx = stages.findIndex((st) => st.state !== 'done');
+      const loadIsDone = orderIsCompleted || (stages.length > 0 && firstIncompleteIdx === -1);
+      const currentIndex = loadIsDone
+        ? steps.length
+        : firstIncompleteIdx >= 0
+          ? firstIncompleteIdx
+          : 0;
+      const curStageObj = !loadIsDone && firstIncompleteIdx >= 0 ? stages[firstIncompleteIdx] : undefined;
+      const curStep = curStageObj?.step ?? null;
+
+      const rawLabel = typeof sec.label === 'string' ? sec.label.trim() : '';
+      const rawServiceLabel =
+        typeof sec.serviceLabel === 'string' && sec.serviceLabel.trim()
+          ? sec.serviceLabel.trim()
+          : rawLabel && !/^Load\s+\d+\/\d+/i.test(rawLabel)
+            ? rawLabel
+            : typeof sec.serviceType === 'string' && sec.serviceType.trim()
+              ? sec.serviceType.trim()
+              : undefined;
+
+      const loadTag = `Load ${loadIndex}/${loadCount}`;
+      const label =
+        rawLabel && /^Load\s+\d+\/\d+/i.test(rawLabel)
+          ? rawLabel
+          : buildLoadLabel(loadIndex, loadCount, rawServiceLabel);
+
+      return {
+        processId,
+        loadIndex,
+        loadCount,
+        loadTag,
+        label,
+        serviceLabel: rawServiceLabel,
+        tokenNumber: typeof sec.tokenNumber === 'string' ? sec.tokenNumber : undefined,
+        steps,
+        currentIndex,
+        currentStep: curStep,
+        currentStepLabel: loadIsDone ? 'Done' : curStep ? stepLabel(curStep) : 'Done',
+        isDone: loadIsDone,
+        currentAssigneeName: curStageObj?.assigneeName,
+        currentMachineName: curStageObj?.machineName,
+        garmentCount: toFiniteNumber(sec.garmentCount),
+        stages,
+      };
+    });
+  }
+
+  // Fallback to single-load stageTimings / stages on the order document
+  const rawSingleStages =
+    order.stageTimings ||
+    opsDetails.stageTimings ||
+    opsDetails.stages ||
+    order.stages;
+
+  const normalizedStages = normalizeStagesMap(rawSingleStages);
+  const activeKeys = Object.keys(normalizedStages).filter((k) =>
+    stageHasAnyActivity(normalizedStages[k])
+  );
+  if (activeKeys.length === 0) return [];
+
+  const steps = resolveSectionSteps(undefined, normalizedStages);
+  const stages = steps.map((step) =>
+    buildStageFromRecord(step, normalizedStages[step], orderIsCompleted)
+  );
+  const firstIncompleteIdx = stages.findIndex((st) => st.state !== 'done');
+  const loadIsDone = orderIsCompleted || (stages.length > 0 && firstIncompleteIdx === -1);
+  const currentIndex = loadIsDone
+    ? steps.length
+    : firstIncompleteIdx >= 0
+      ? firstIncompleteIdx
+      : 0;
+  const curStageObj = !loadIsDone && firstIncompleteIdx >= 0 ? stages[firstIncompleteIdx] : undefined;
+  const curStep = curStageObj?.step ?? null;
+  const serviceLabel =
+    typeof order.serviceLabel === 'string' && order.serviceLabel.trim()
+      ? order.serviceLabel.trim()
+      : typeof opsDetails.serviceLabel === 'string' && opsDetails.serviceLabel.trim()
+        ? opsDetails.serviceLabel.trim()
+        : undefined;
+
+  return [
+    {
+      processId: defaultOrderId,
+      loadIndex: 1,
+      loadCount: 1,
+      loadTag: 'Load 1/1',
+      label: buildLoadLabel(1, 1, serviceLabel),
+      serviceLabel,
+      tokenNumber: typeof order.tokenNumber === 'string' ? order.tokenNumber : undefined,
+      steps,
+      currentIndex,
+      currentStep: curStep,
+      currentStepLabel: loadIsDone ? 'Done' : curStep ? stepLabel(curStep) : 'Done',
+      isDone: loadIsDone,
+      currentAssigneeName: curStageObj?.assigneeName,
+      currentMachineName: curStageObj?.machineName,
+      garmentCount:
+        toFiniteNumber(order.garmentCount) ??
+        toFiniteNumber(opsDetails.garmentCount) ??
+        toFiniteNumber(opsDetails.garments?.count),
+      stages,
+    },
+  ];
 }
 
 function inferLoadIndex(proc: any, fallbackIndex: number): number {
@@ -388,19 +715,15 @@ export function aggregateMultiLoadOrder(order: any, orderProcesses: any[] = []):
   }
 
   // Archived / completed order fallback (no live ops_process documents)
-  const rawArchivedTimings = Array.isArray(safeOrder.loadTimings)
-    ? safeOrder.loadTimings
-    : Array.isArray(opsDetails.loadTimings)
-    ? opsDetails.loadTimings
-    : [];
+  const rawArchivedTimings = extractRawLoadTimings(safeOrder);
 
   let loadTimings: LoadTimingSection[] = [];
   if (rawArchivedTimings.length > 0) {
     const normalized = rawArchivedTimings.map((sec: any, idx: number) => {
-      const loadIndex =
-        typeof sec?.loadIndex === 'number' && Number.isFinite(sec.loadIndex) && sec.loadIndex > 0
-          ? Math.floor(sec.loadIndex)
-          : idx + 1;
+      const loadIndex = inferLoadIndex(
+        { id: sec?.processId, loadIndex: sec?.loadIndex },
+        idx + 1
+      );
       return { sec, loadIndex, originalIdx: idx };
     });
     normalized.sort((a: any, b: any) => a.loadIndex - b.loadIndex || a.originalIdx - b.originalIdx);
@@ -413,10 +736,11 @@ export function aggregateMultiLoadOrder(order: any, orderProcesses: any[] = []):
 
     loadTimings = normalized.map(({ sec, loadIndex }: any) => {
       const processId = String(sec?.processId || `${defaultOrderId}__${loadIndex}`);
+      const rawLabel = typeof sec?.label === 'string' ? sec.label.trim() : '';
       const label =
-        typeof sec?.label === 'string' && sec.label.trim()
-          ? sec.label.trim()
-          : buildLoadLabel(loadIndex, inferredCount, sec?.serviceLabel);
+        rawLabel && /^Load\s+\d+\/\d+/i.test(rawLabel)
+          ? rawLabel
+          : buildLoadLabel(loadIndex, inferredCount, sec?.serviceLabel || rawLabel || undefined);
       return {
         processId,
         label,
@@ -426,7 +750,8 @@ export function aggregateMultiLoadOrder(order: any, orderProcesses: any[] = []):
       };
     });
   } else {
-    const singleStages = opsDetails.stages ?? safeOrder.stages;
+    const singleStages =
+      safeOrder.stageTimings ?? opsDetails.stageTimings ?? opsDetails.stages ?? safeOrder.stages;
     if (singleStages && typeof singleStages === 'object' && Object.keys(singleStages).length > 0) {
       loadTimings = [
         {

@@ -9,14 +9,14 @@
 ## 1. Verification Baseline
 
 - **TypeScript (`npx tsc --noEmit`)**: PASS (0 errors)
-- **Unit Tests (`npm run test`)**: PASS (23 test files, 291/291 tests passing)
+- **Unit Tests (`npm run test`)**: PASS (23 test files, 296/296 tests passing)
 - **Cloud Functions (`node --check` + `node --test`)**: PASS (`ops/functions/index.js`, `ops/functions/dispatch.js`, 57/57 dispatch tests passing)
 
 ## 2. Recently Shipped Baseline
 
 - **Field Feedback Fixes — Packaging Draft Persistence & Supervisor Multi-Load Full Staging (`packagingDraft.ts`, `packagingDraftStore.ts`, `PackagingVerification.tsx`, `multiLoad.ts`, `MultiLoadPipelineCard.tsx`, `OrderDetailScreen.tsx`, `FloorBoardScreen.tsx`, 10 new unit tests)**:
   - **Packaging Progress Persistence**: Added pure `src/utils/packagingDraft.ts` + AsyncStorage-backed Zustand store `src/store/packagingDraftStore.ts` (`spinzo-packaging-drafts-v1`, keyed by `processId` with `orderId` fallback) to persist wizard `step`, untag `scannedSeqs`, already-uploaded remote `photos`/`videoUrl`, and `bundles` across modal unmounts and new order assignment switches (even completing in-flight uploads after unmount); auto-resumes on return to `OrderDetailScreen` and clears only after `completePackaging` succeeds.
-  - **Supervisor Full Multi-Load Staging View**: Added `resolveParentOrderId`, `sortSplitProcesses`, `formatLoadBadge`, and `buildMultiLoadPipelines` in `src/utils/multiLoad.ts` + reusable `src/components/MultiLoadPipelineCard.tsx`; supervisor `OrderDetailScreen` now displays every split load (`Load 1/3`, `Load 2/3`, `Load 3/3`) with its full ordered stage pipeline, assignee, machine, and timings plus load-labelled tabs, and `FloorBoardScreen` renders per-load staging rows + Assign Helper buttons on split-load processing cards.
+  - **Supervisor Full Multi-Load Staging View & Delivered Breakdown**: Added `resolveParentOrderId`, `sortSplitProcesses`, `formatLoadBadge`, `buildMultiLoadPipelines`, and `buildPipelinesFromOrderTimings` (object-map + array `loadTimings` + `stageTimings` fallback) in `src/utils/multiLoad.ts` + reusable `src/components/MultiLoadPipelineCard.tsx` + session-cached `fetchProcessesForOrder` in `src/store/opsProcessStore.ts`; supervisor `OrderDetailScreen` now displays every split load (`Load 1/3`, `Load 2/3`, `Load 3/3`) with its full ordered stage pipeline, assignee, machine, and timings on **both** active and delivered/completed orders, `FloorBoardScreen` renders per-load staging rows + multi-load badges with zero extra reads, and `ProcessingScreen.tsx` restores the 3-col desktop / 2-col tablet / 1-col mobile card grid while keeping `SectionList` virtualization.
 
 - **Speed-First Architecture, Android 60fps & Firebase Cost Overhaul (Backend + Indexes + Client Stores + Optimistic UI + Android 60fps + Supervisor Reporting)**:
   - **Live Firestore Composite Indexes (`spin-it-a135a`)**: Created `ops_tasks (assignee ASC, status ASC)` (`COLLECTION`) and `ops_delivery_tasks (assignee ASC, status ASC)` (`COLLECTION`) — both `READY`; verified `orders (status ASC, createdAt DESC)` and `(status ASC, updatedAt DESC)` (`COLLECTION_GROUP`) `READY`.

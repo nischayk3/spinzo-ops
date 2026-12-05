@@ -3,6 +3,9 @@ import { Platform, Vibration } from 'react-native';
 import {
   db,
   collection,
+  doc,
+  getDoc,
+  getDocs,
   onSnapshot,
   query,
   where,
@@ -17,6 +20,7 @@ import {
   currentStep,
   StageRecord,
 } from '../utils/opsProcess';
+import { sortSplitProcesses } from '../utils/multiLoad';
 import { scheduleStageNudgeTimer, cancelStageNudgeTimer } from '../utils/systemNotifications';
 import { STAGE_NUDGE_RULES, toMillis } from '../utils/stageNudges';
 import {
@@ -57,12 +61,14 @@ export interface ActionErrorInfo {
 interface OpsProcessState {
   processes: OpsProcess[];
   processById: Record<string, OpsProcess>;
+  completedProcessesByOrderId: Record<string, OpsProcess[]>;
   myProcesses: OpsProcess[];
   isLoading: boolean;
   error: string | null;
   lastActionError: ActionErrorInfo | null;
   clearActionError: () => void;
   initialize: (uid: string, force?: boolean) => void;
+  fetchProcessesForOrder: (orderId: string, force?: boolean) => Promise<OpsProcess[]>;
   claim: (orderId: string, tokenNumber?: string, userId?: string, vendorId?: string, helperId?: string) => Promise<OpsProcessingResult>;
   acceptStep: (orderId: string, processId?: string, userId?: string, vendorId?: string) => Promise<OpsProcessingResult>;
   startStep: (orderId: string, processId?: string) => Promise<OpsProcessingResult>;
@@ -104,6 +110,7 @@ const rawProcessMap = new Map<string, OpsProcess>();
 let pendingOverlays: Record<string, OptimisticProcessPatch> = {};
 const overlayTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const scheduledHandsOnTimers = new Set<string>();
+const inFlightOrderProcessFetches = new Map<string, Promise<OpsProcess[]>>();
 
 const HANDS_ON_NUDGE_DELAY_SECONDS = 10 * 60; // 10 minutes initial reminder for tagging/packaging
 
@@ -285,12 +292,83 @@ export const useOpsProcessStore = create<OpsProcessState>((set, get) => {
   return {
     processes: [],
     processById: {},
+    completedProcessesByOrderId: {},
     myProcesses: [],
     isLoading: false,
     error: null,
     lastActionError: null,
 
     clearActionError: () => set({ lastActionError: null }),
+
+    fetchProcessesForOrder: async (orderId, force) => {
+      const cleanId = typeof orderId === 'string' ? orderId.trim() : '';
+      if (!cleanId) return [];
+
+      const cached = get().completedProcessesByOrderId[cleanId];
+      if (!force && cached !== undefined) {
+        return cached;
+      }
+
+      const existingPromise = inFlightOrderProcessFetches.get(cleanId);
+      if (!force && existingPromise) {
+        return existingPromise;
+      }
+
+      const fetchPromise = (async (): Promise<OpsProcess[]> => {
+        try {
+          const procCol = collection(db, 'ops_process');
+          const [parentSnapRes, orderSnapRes, directDocRes] = await Promise.allSettled([
+            getDocs(query(procCol, where('parentOrderId', '==', cleanId))),
+            getDocs(query(procCol, where('orderId', '==', cleanId))),
+            getDoc(doc(db, 'ops_process', cleanId)),
+          ]);
+
+          const deduped = new Map<string, OpsProcess>();
+          const ingestQuerySnap = (snap: any) => {
+            if (!snap) return;
+            if (typeof snap.forEach === 'function') {
+              snap.forEach((d: any) => {
+                const data = typeof d.data === 'function' ? d.data() : d.data;
+                if (data) deduped.set(d.id, parseOpsProcess(d.id, data));
+              });
+            } else if (Array.isArray(snap.docs)) {
+              for (const d of snap.docs) {
+                const data = typeof d.data === 'function' ? d.data() : d.data;
+                if (data) deduped.set(d.id, parseOpsProcess(d.id, data));
+              }
+            }
+          };
+
+          if (parentSnapRes.status === 'fulfilled') ingestQuerySnap(parentSnapRes.value);
+          if (orderSnapRes.status === 'fulfilled') ingestQuerySnap(orderSnapRes.value);
+          if (directDocRes.status === 'fulfilled') {
+            const d: any = directDocRes.value;
+            const exists = typeof d?.exists === 'function' ? d.exists() : Boolean(d?.exists);
+            if (exists) {
+              const data = typeof d.data === 'function' ? d.data() : d.data;
+              if (data) deduped.set(d.id || cleanId, parseOpsProcess(d.id || cleanId, data));
+            }
+          }
+
+          const sorted = sortSplitProcesses(Array.from(deduped.values()));
+          set((state) => ({
+            completedProcessesByOrderId: {
+              ...state.completedProcessesByOrderId,
+              [cleanId]: sorted,
+            },
+          }));
+          return sorted;
+        } catch (err) {
+          console.warn('[opsProcessStore] fetchProcessesForOrder failed:', cleanId, err);
+          return get().completedProcessesByOrderId[cleanId] || [];
+        } finally {
+          inFlightOrderProcessFetches.delete(cleanId);
+        }
+      })();
+
+      inFlightOrderProcessFetches.set(cleanId, fetchPromise);
+      return fetchPromise;
+    },
 
     initialize: (uid, force) => {
       if (unsub && activeUid === uid && !force) return;
@@ -908,9 +986,11 @@ export const useOpsProcessStore = create<OpsProcessState>((set, get) => {
       clearAllOverlayTimers();
       pendingOverlays = {};
       scheduledHandsOnTimers.clear();
+      inFlightOrderProcessFetches.clear();
       set({
         processes: [],
         processById: {},
+        completedProcessesByOrderId: {},
         myProcesses: [],
         isLoading: false,
         error: null,

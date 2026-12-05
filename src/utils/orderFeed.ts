@@ -94,8 +94,11 @@ export interface FeedOrder {
   garmentCount?: number;
   qualityPhotos?: any;
   packagingPhotos?: any;
+  packagingVideos?: any;
   packagingProof?: any;
   proofUrl?: string;
+  loadCount?: number;
+  loadTimings?: any;
   stageTimings?: Record<string, {
     step?: string;
     acceptedAt?: any;

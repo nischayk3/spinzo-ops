@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   aggregateMultiLoadOrder,
   buildMultiLoadPipelines,
+  buildPipelinesFromOrderTimings,
   formatLoadBadge,
   resolveParentOrderId,
   sortSplitProcesses,
@@ -199,6 +200,58 @@ describe('aggregateMultiLoadOrder', () => {
     expect(res.videos).toEqual([]);
     expect(res.loadTimings).toEqual([]);
   });
+
+  it('detects multi-load delivered orders from Firestore object-map loadTimings with 0 live processes', () => {
+    const deliveredOrder = {
+      id: 'ord_deliv_map',
+      status: 'delivered',
+      garmentCount: 24,
+      opsDetails: {
+        loadTimings: {
+          ord_deliv_map__load_3: {
+            label: 'Wash & Fold',
+            serviceType: 'wash_fold',
+            loadIndex: 3,
+            loadCount: 3,
+            garmentCount: 8,
+            stages: {
+              tagging: { assigneeName: 'Ravi', completedAt: 1000 },
+              packaging: { assigneeName: 'Amit', completedAt: 5000 },
+            },
+          },
+          ord_deliv_map__load_1: {
+            label: 'Wash & Fold',
+            serviceType: 'wash_fold',
+            loadIndex: 1,
+            loadCount: 3,
+            garmentCount: 8,
+            stages: {
+              tagging: { assigneeName: 'Ravi', completedAt: 900 },
+              packaging: { assigneeName: 'Sita', completedAt: 4500 },
+            },
+          },
+          ord_deliv_map__load_2: {
+            label: 'Wash & Fold',
+            serviceType: 'wash_fold',
+            loadIndex: 2,
+            loadCount: 3,
+            garmentCount: 8,
+            stages: {
+              tagging: { assigneeName: 'Ravi', completedAt: 950 },
+              packaging: { assigneeName: 'Sita', completedAt: 4800 },
+            },
+          },
+        },
+      },
+    };
+
+    const res = aggregateMultiLoadOrder(deliveredOrder, []);
+    expect(res.isMultiLoad).toBe(true);
+    expect(res.loadCount).toBe(3);
+    expect(res.totalGarments).toBe(24);
+    expect(res.loadTimings.map((t) => t.loadIndex)).toEqual([1, 2, 3]);
+    expect(res.loadTimings[0].label).toBe('Load 1/3 · Wash & Fold');
+  });
 });
 
 describe('multiLoad pipeline helpers', () => {
@@ -315,5 +368,169 @@ describe('multiLoad pipeline helpers', () => {
       'pending',
       'pending',
     ]);
+  });
+});
+
+describe('buildPipelinesFromOrderTimings', () => {
+  it('reconstructs sorted 3-load pipelines from Firestore object-map order.loadTimings with durations & assignees', () => {
+    const t0 = 1_700_000_000_000;
+    const deliveredOrder = {
+      id: 'ord_hist_3',
+      status: 'delivered',
+      loadTimings: {
+        ord_hist_3__load_2: {
+          label: 'Wash & Iron',
+          serviceType: 'wash_iron',
+          loadIndex: 2,
+          loadCount: 3,
+          garmentCount: 9,
+          stages: {
+            tagging: { assigneeName: 'Ravi', startedAt: t0, completedAt: t0 + 4 * 60_000 },
+            getting_washed: {
+              assigneeName: 'Amit',
+              machineName: 'Washer 2',
+              acceptedAt: t0 + 5 * 60_000,
+              startedAt: t0 + 7 * 60_000,
+              completedAt: t0 + 43 * 60_000,
+            },
+            packaging: { assigneeName: 'Sita', completedAt: t0 + 90 * 60_000, acceptToCompleteMin: 6 },
+          },
+        },
+        ord_hist_3__load_1: {
+          label: 'Wash & Iron',
+          serviceType: 'wash_iron',
+          loadIndex: 1,
+          loadCount: 3,
+          garmentCount: 10,
+          stages: {
+            tagging: { assigneeName: 'Ravi', completedAt: t0 + 3 * 60_000, acceptToCompleteMin: 3 },
+            getting_washed: {
+              assigneeName: 'Ravi',
+              machineName: 'Washer 1',
+              completedAt: t0 + 40 * 60_000,
+              startToCompleteMin: 35,
+            },
+            getting_dried: {
+              assigneeName: 'Amit',
+              machineName: 'Dryer 1',
+              completedAt: t0 + 82 * 60_000,
+              startToCompleteMin: 40,
+            },
+            packaging: { assigneeName: 'Sita', completedAt: t0 + 88 * 60_000, acceptToCompleteMin: 5 },
+          },
+        },
+        ord_hist_3__load_3: {
+          label: 'Wash & Iron',
+          serviceType: 'wash_iron',
+          loadIndex: 3,
+          loadCount: 3,
+          garmentCount: 7,
+          stages: {
+            tagging: { assigneeName: 'Ravi', completedAt: t0 + 5 * 60_000 },
+            packaging: { assigneeName: 'Sita', completedAt: t0 + 95 * 60_000 },
+          },
+        },
+      },
+    };
+
+    const pipelines = buildPipelinesFromOrderTimings(deliveredOrder);
+    expect(pipelines).toHaveLength(3);
+    expect(pipelines.map((p) => p.loadTag)).toEqual(['Load 1/3', 'Load 2/3', 'Load 3/3']);
+    expect(pipelines.every((p) => p.isDone)).toBe(true);
+    expect(pipelines.every((p) => p.currentStepLabel === 'Done')).toBe(true);
+
+    // Load 1 stages preserve canonical order and who-did-what
+    expect(pipelines[0].stages.map((s) => s.step)).toEqual([
+      'tagging',
+      'getting_washed',
+      'getting_dried',
+      'packaging',
+    ]);
+    expect(pipelines[0].stages[1].assigneeName).toBe('Ravi');
+    expect(pipelines[0].stages[1].machineName).toBe('Washer 1');
+    expect(pipelines[0].stages[1].startToCompleteMin).toBe(35);
+    expect(pipelines[0].garmentCount).toBe(10);
+
+    // Load 2 computes durationMs, startToCompleteMin, and acceptToCompleteMin from timestamps
+    const wash2 = pipelines[1].stages.find((s) => s.step === 'getting_washed');
+    expect(wash2?.assigneeName).toBe('Amit');
+    expect(wash2?.machineName).toBe('Washer 2');
+    expect(wash2?.durationMs).toBe(36 * 60_000);
+    expect(wash2?.startToCompleteMin).toBe(36);
+    expect(wash2?.acceptToCompleteMin).toBe(38);
+  });
+
+  it('reconstructs pipelines from array opsDetails.loadTimings', () => {
+    const order = {
+      id: 'ord_arr_2',
+      status: 'ready',
+      opsDetails: {
+        loadTimings: [
+          {
+            processId: 'ord_arr_2__2',
+            label: 'Load 2/2 · Wash & Fold',
+            loadIndex: 2,
+            loadCount: 2,
+            stages: {
+              tagging: { assigneeName: 'Kiran', completedAt: 2000 },
+              packaging: { assigneeName: 'Kiran', completedAt: 6000 },
+            },
+          },
+          {
+            processId: 'ord_arr_2__1',
+            label: 'Load 1/2 · Wash & Fold',
+            loadIndex: 1,
+            loadCount: 2,
+            stages: {
+              tagging: { assigneeName: 'Ravi', completedAt: 1000 },
+              packaging: { assigneeName: 'Ravi', completedAt: 5000 },
+            },
+          },
+        ],
+      },
+    };
+
+    const pipelines = buildPipelinesFromOrderTimings(order);
+    expect(pipelines).toHaveLength(2);
+    expect(pipelines.map((p) => p.loadTag)).toEqual(['Load 1/2', 'Load 2/2']);
+    expect(pipelines[0].stages[0].assigneeName).toBe('Ravi');
+    expect(pipelines[1].stages[0].assigneeName).toBe('Kiran');
+  });
+
+  it('falls back to single-load stageTimings and normalizes legacy step aliases', () => {
+    const order = {
+      id: 'ord_single_hist',
+      status: 'delivered',
+      garmentCount: 11,
+      opsDetails: {
+        stageTimings: {
+          tagging: { assigneeName: 'Ravi', completedAt: 1000, acceptToCompleteMin: 4 },
+          wash: { assigneeName: 'Amit', machineName: 'Washer 1', completedAt: 3000, startToCompleteMin: 35 },
+          drying: { assigneeName: 'Amit', machineName: 'Dryer 2', completedAt: 5000, startToCompleteMin: 40 },
+          ironing: { assigneeName: 'Sita', completedAt: 7000, acceptToCompleteMin: 18 },
+          packaging: { assigneeName: 'Sita', completedAt: 8000, acceptToCompleteMin: 5 },
+        },
+      },
+    };
+
+    const pipelines = buildPipelinesFromOrderTimings(order);
+    expect(pipelines).toHaveLength(1);
+    expect(pipelines[0].loadTag).toBe('Load 1/1');
+    expect(pipelines[0].isDone).toBe(true);
+    expect(pipelines[0].garmentCount).toBe(11);
+    expect(pipelines[0].stages.map((s) => s.step)).toEqual([
+      'tagging',
+      'getting_washed',
+      'getting_dried',
+      'getting_ironed',
+      'packaging',
+    ]);
+    expect(pipelines[0].stages[1].machineName).toBe('Washer 1');
+    expect(pipelines[0].stages[3].assigneeName).toBe('Sita');
+  });
+
+  it('returns empty array when order has no timing records', () => {
+    expect(buildPipelinesFromOrderTimings(null)).toEqual([]);
+    expect(buildPipelinesFromOrderTimings({ id: 'ord_none', status: 'delivered' })).toEqual([]);
   });
 });

@@ -19,11 +19,12 @@ import { useOrderFeedStore } from '../../store/orderFeedStore';
 import { useStaffRosterStore } from '../../store/staffRosterStore';
 import { serviceSummary, orderTotal, parseOrderTokens, formatItemSummary, slotLabel, getPickupInfo, formatDateTime, computePickupBenchmark, computeDeliveryBenchmark, isExpressOrder } from '../../utils/orderFeed';
 import { computeOrderUrgency, getOrderTimestamps, formatCompactDateTime, formatCompactDuration, toEpochMs } from '../../utils/orderUrgency';
-import { currentStep, isDone, stage, stepLabel, GarmentsRecord } from '../../utils/opsProcess';
+import { currentStep, isDone, stage, stepLabel, GarmentsRecord, OpsProcess } from '../../utils/opsProcess';
 import { opsTimeline } from '../../utils/opsTimeline';
 import {
   aggregateMultiLoadOrder,
   buildMultiLoadPipelines,
+  buildPipelinesFromOrderTimings,
   resolveParentOrderId,
   sortSplitProcesses,
 } from '../../utils/multiLoad';
@@ -367,9 +368,18 @@ export function OrderDetailScreen({ route, navigation }: Props) {
   const user = useAuthStore(s => s.user);
   const activeRole = useAuthStore(s => s.activeRole);
   const order = useOrderFeedStore(s => s.orderById?.[orderId]);
-  const orderProcesses = useOpsProcessStore(
+  const liveOrderProcesses = useOpsProcessStore(
     useShallow(s => sortSplitProcesses(s.processes.filter(p => resolveParentOrderId(p) === orderId)))
   );
+  const fetchedOrderProcesses = useOpsProcessStore(s => s.completedProcessesByOrderId[orderId]);
+  const fetchProcessesForOrder = useOpsProcessStore(s => s.fetchProcessesForOrder);
+  const orderProcesses = useMemo(() => {
+    if (!fetchedOrderProcesses || fetchedOrderProcesses.length === 0) return liveOrderProcesses;
+    const merged = new Map<string, OpsProcess>();
+    for (const p of fetchedOrderProcesses) merged.set(p.id, p);
+    for (const p of liveOrderProcesses) merged.set(p.id, p);
+    return sortSplitProcesses(Array.from(merged.values()));
+  }, [liveOrderProcesses, fetchedOrderProcesses]);
   const claim = useOpsProcessStore(s => s.claim);
   const startStep = useOpsProcessStore(s => s.startStep);
   const completeStep = useOpsProcessStore(s => s.completeStep);
@@ -419,6 +429,54 @@ export function OrderDetailScreen({ route, navigation }: Props) {
   const cur = process ? currentStep(process) : null;
   const curStage = cur ? stage(process!, cur) : undefined;
   const isSupervisor = activeRole === 'supervisor' || activeRole === 'admin' || staffRole === 'supervisor' || staffRole === 'admin';
+
+  // On-demand session-cached fetch of completed ('done') ops_process docs when viewing
+  // ready / out_for_delivery / delivered / cancelled orders or partially-completed multi-load orders.
+  const refreshedTerminalRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!orderId) return;
+    const statusLower = String(order?.status || '').toLowerCase();
+    const isCompletedOrTerminal =
+      statusLower === 'ready' ||
+      statusLower === 'out_for_delivery' ||
+      statusLower === 'delivered' ||
+      statusLower === 'cancelled';
+
+    const expectedLoadCount = Math.max(
+      liveOrderProcesses.reduce((m, p) => Math.max(m, p.loadCount || p.siblingCount || 0), 0),
+      Number(order?.loadCount || order?.opsDetails?.loadCount || 0)
+    );
+    const hasMissingDoneLoads = isSupervisor && expectedLoadCount > liveOrderProcesses.length;
+    const shouldFetch =
+      isCompletedOrTerminal ||
+      hasMissingDoneLoads ||
+      (isSupervisor && statusLower === 'processing' && liveOrderProcesses.length === 0);
+
+    if (!shouldFetch) return;
+
+    const refreshKey = `${orderId}:${statusLower}`;
+    const hasStaleCachedInProgress =
+      isCompletedOrTerminal &&
+      Array.isArray(fetchedOrderProcesses) &&
+      fetchedOrderProcesses.some(p => !isDone(p)) &&
+      refreshedTerminalRef.current !== refreshKey;
+
+    if (hasStaleCachedInProgress) {
+      refreshedTerminalRef.current = refreshKey;
+      void fetchProcessesForOrder(orderId, true);
+    } else if (fetchedOrderProcesses === undefined) {
+      void fetchProcessesForOrder(orderId);
+    }
+  }, [
+    orderId,
+    order?.status,
+    order?.loadCount,
+    order?.opsDetails?.loadCount,
+    isSupervisor,
+    liveOrderProcesses,
+    fetchedOrderProcesses,
+    fetchProcessesForOrder,
+  ]);
 
   // Granular machine-capacity subscription: only returns primitive counts/orderIds for the current machine step
   const machineCapacityState = useOpsProcessStore(
@@ -675,7 +733,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
     if (process) {
       const raw = opsTimeline(process);
       const activeOrDone = raw
-        .filter(e => e.startedAt || e.completedAt || e.queuedAt)
+        .filter(e => e.startedAt || e.completedAt || e.queuedAt || e.acceptedAt || e.assigneeName)
         .map(e => {
           const st = stage(process, e.step);
           return {
@@ -687,14 +745,20 @@ export function OrderDetailScreen({ route, navigation }: Props) {
         });
       if (activeOrDone.length > 0) return activeOrDone;
     }
-    const timings = order?.stageTimings || order?.opsDetails?.stageTimings;
+    const timings =
+      order?.stageTimings ||
+      order?.opsDetails?.stageTimings ||
+      order?.opsDetails?.stages ||
+      (order as any)?.stages;
     return buildStageEvents(timings);
   }, [process, order]);
 
-  const multiLoadPipelines = useMemo(
-    () => buildMultiLoadPipelines(orderProcesses),
-    [orderProcesses]
-  );
+  const multiLoadPipelines = useMemo(() => {
+    if (orderProcesses.length > 0) {
+      return buildMultiLoadPipelines(orderProcesses);
+    }
+    return buildPipelinesFromOrderTimings(order);
+  }, [orderProcesses, order]);
 
   const multiLoadTimings = useMemo(() => {
     if (aggregated.loadTimings.length <= 1) return [];

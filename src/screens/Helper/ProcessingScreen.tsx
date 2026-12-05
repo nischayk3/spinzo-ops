@@ -66,6 +66,11 @@ interface QueueItem {
   process?: OpsProcess;
 }
 
+interface QueueRow {
+  key: string;
+  items: QueueItem[];
+}
+
 interface AssignModalState {
   visible: boolean;
   processId: string;
@@ -77,8 +82,21 @@ interface AssignModalState {
 interface ProcessSection {
   key: 'mine' | 'inProgress' | 'pending';
   title: string;
-  data: QueueItem[];
+  data: QueueRow[];
 }
+
+const chunkIntoRows = (items: QueueItem[], cols: number): QueueRow[] => {
+  const safeCols = Math.max(1, cols);
+  const rows: QueueRow[] = [];
+  for (let i = 0; i < items.length; i += safeCols) {
+    const slice = items.slice(i, i + safeCols);
+    rows.push({
+      key: slice.map(item => item.key).join('|'),
+      items: slice,
+    });
+  }
+  return rows;
+};
 
 const LiveTimer = React.memo(function LiveTimer({ startTimeMs }: { startTimeMs: number }) {
   const [, setTick] = useState(0);
@@ -750,13 +768,15 @@ function SupervisorFeed() {
     setAssignModalData(data);
   }, []);
 
+  const numCols = isDesktop ? 3 : isTablet ? 2 : 1;
+
   const sections = useMemo<ProcessSection[]>(() => {
     const list: ProcessSection[] = [];
     if (filteredMyItems.length > 0) {
       list.push({
         key: 'mine',
         title: `My Assigned Tasks (${filteredMyItems.length})`,
-        data: filteredMyItems,
+        data: chunkIntoRows(filteredMyItems, numCols),
       });
     }
     if (role !== 'helper' && filteredInProgress.length > 0) {
@@ -769,7 +789,7 @@ function SupervisorFeed() {
       list.push({
         key: 'inProgress',
         title,
-        data: filteredInProgress,
+        data: chunkIntoRows(filteredInProgress, numCols),
       });
     }
     if (role !== 'helper' && filteredPending.length > 0) {
@@ -782,11 +802,11 @@ function SupervisorFeed() {
       list.push({
         key: 'pending',
         title,
-        data: filteredPending,
+        data: chunkIntoRows(filteredPending, numCols),
       });
     }
     return list;
-  }, [filteredMyItems, filteredInProgress, filteredPending, role, selected, inProgressByOthers.length, resources.washers, resources.dryers]);
+  }, [filteredMyItems, filteredInProgress, filteredPending, numCols, role, selected, inProgressByOthers.length, resources.washers, resources.dryers]);
 
   const renderSectionHeader = useCallback(({ section }: { section: ProcessSection }) => {
     if (section.key === 'mine') {
@@ -850,26 +870,58 @@ function SupervisorFeed() {
     );
   }, [maxContainerStyle, selected, inProgressByOthers.length, resources.washers, resources.dryers, hasUnassignedPending, role, handleAutoDrain, drainingQueues]);
 
-  const renderSectionItem = useCallback(({ item }: { item: QueueItem }) => {
-    const order = getOrder(item.orderId);
-    const urgency = urgencyByOrderId.get(item.orderId) || fallbackUrgency;
+  const renderSectionItem = useCallback(({ item: row }: { item: QueueRow }) => {
+    if (numCols === 1) {
+      const item = row.items[0];
+      if (!item) return null;
+      const order = getOrder(item.orderId);
+      const urgency = urgencyByOrderId.get(item.orderId) || fallbackUrgency;
+      return (
+        <View style={maxContainerStyle}>
+          <ProcessCard
+            item={item}
+            order={order}
+            urgency={urgency}
+            userId={userId}
+            role={role}
+            nowMs={nowMs}
+            onPress={handleItemPress}
+            onOpenAssign={handleOpenAssignModal}
+          />
+        </View>
+      );
+    }
+
+    const spacers = Math.max(0, numCols - row.items.length);
     return (
-      <View style={maxContainerStyle}>
-        <ProcessCard
-          item={item}
-          order={order}
-          urgency={urgency}
-          userId={userId}
-          role={role}
-          nowMs={nowMs}
-          onPress={handleItemPress}
-          onOpenAssign={handleOpenAssignModal}
-        />
+      <View style={maxContainerStyle} className="flex-row gap-3 items-stretch">
+        {row.items.map(item => {
+          const order = getOrder(item.orderId);
+          const urgency = urgencyByOrderId.get(item.orderId) || fallbackUrgency;
+          return (
+            <View key={item.key} className="flex-1 min-w-0">
+              <ProcessCard
+                item={item}
+                order={order}
+                urgency={urgency}
+                userId={userId}
+                role={role}
+                nowMs={nowMs}
+                onPress={handleItemPress}
+                onOpenAssign={handleOpenAssignModal}
+              />
+            </View>
+          );
+        })}
+        {spacers > 0 &&
+          Array.from({ length: spacers }).map((_, idx) => (
+            <View key={`spacer-${idx}`} className="flex-1 min-w-0" />
+          ))}
       </View>
     );
-  }, [getOrder, urgencyByOrderId, fallbackUrgency, maxContainerStyle, userId, role, nowMs, handleItemPress, handleOpenAssignModal]);
+  }, [numCols, getOrder, urgencyByOrderId, fallbackUrgency, maxContainerStyle, userId, role, nowMs, handleItemPress, handleOpenAssignModal]);
 
-  const keyExtractor = useCallback((item: QueueItem) => item.key, []);
+  const keyExtractor = useCallback((row: QueueRow) => row.key, []);
 
   if (isLoading && processes.length === 0) {
     return (
@@ -1037,7 +1089,7 @@ function SupervisorFeed() {
       </View>
 
       {/* Virtualized SectionList */}
-      <SectionList<QueueItem, ProcessSection>
+      <SectionList<QueueRow, ProcessSection>
         sections={sections}
         keyExtractor={keyExtractor}
         renderItem={renderSectionItem}
