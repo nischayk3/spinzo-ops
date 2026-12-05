@@ -21,7 +21,18 @@ import { serviceSummary, orderTotal, parseOrderTokens, formatItemSummary, slotLa
 import { computeOrderUrgency, getOrderTimestamps, formatCompactDateTime, formatCompactDuration, toEpochMs } from '../../utils/orderUrgency';
 import { currentStep, isDone, stage, stepLabel, GarmentsRecord } from '../../utils/opsProcess';
 import { opsTimeline } from '../../utils/opsTimeline';
-import { aggregateMultiLoadOrder } from '../../utils/multiLoad';
+import {
+  aggregateMultiLoadOrder,
+  buildMultiLoadPipelines,
+  resolveParentOrderId,
+  sortSplitProcesses,
+} from '../../utils/multiLoad';
+import {
+  hasPackagingDraftProgress,
+  packagingDraftKey,
+} from '../../utils/packagingDraft';
+import { usePackagingDraftStore } from '../../store/packagingDraftStore';
+import { MultiLoadPipelineCard } from '../../components/MultiLoadPipelineCard';
 import { printGarmentLabels } from '../../utils/labelPrint';
 import { verifyStoreOTP } from '../../utils/opsPickup';
 import { canStartStage } from './ProcessingScreen';
@@ -357,7 +368,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
   const activeRole = useAuthStore(s => s.activeRole);
   const order = useOrderFeedStore(s => s.orderById?.[orderId]);
   const orderProcesses = useOpsProcessStore(
-    useShallow(s => s.processes.filter(p => p.orderId === orderId))
+    useShallow(s => sortSplitProcesses(s.processes.filter(p => resolveParentOrderId(p) === orderId)))
   );
   const claim = useOpsProcessStore(s => s.claim);
   const startStep = useOpsProcessStore(s => s.startStep);
@@ -436,6 +447,18 @@ export function OrderDetailScreen({ route, navigation }: Props) {
   }, [cur]);
 
   const [showPackagingVerification, setShowPackagingVerification] = useState(false);
+
+  const activePackagingDraftKey = useMemo(
+    () => packagingDraftKey(orderId, process?.id),
+    [orderId, process?.id]
+  );
+  const hasSavedPackagingDraft = usePackagingDraftStore(s =>
+    hasPackagingDraftProgress(s.drafts[activePackagingDraftKey])
+  );
+
+  useEffect(() => {
+    setShowPackagingVerification(false);
+  }, [orderId, selectedProcessId]);
   
   const [showCancelModal, setShowCancelModal] = useState(false);
   const [showRescheduleModal, setShowRescheduleModal] = useState(false);
@@ -667,6 +690,11 @@ export function OrderDetailScreen({ route, navigation }: Props) {
     const timings = order?.stageTimings || order?.opsDetails?.stageTimings;
     return buildStageEvents(timings);
   }, [process, order]);
+
+  const multiLoadPipelines = useMemo(
+    () => buildMultiLoadPipelines(orderProcesses),
+    [orderProcesses]
+  );
 
   const multiLoadTimings = useMemo(() => {
     if (aggregated.loadTimings.length <= 1) return [];
@@ -1377,10 +1405,13 @@ export function OrderDetailScreen({ route, navigation }: Props) {
       }
 
       // Packaging Verification Flow
-      if (cur === 'packaging' && showPackagingVerification) {
+      if (cur === 'packaging' && started && (showPackagingVerification || hasSavedPackagingDraft)) {
+        const currentDraftKey = activePackagingDraftKey;
         return (
           <PackagingVerification
+            key={currentDraftKey}
             orderId={orderId}
+            processId={process?.id}
             totalGarments={garments?.count || 0}
             onComplete={(payload) => {
               silenceActiveAlerts();
@@ -1390,7 +1421,9 @@ export function OrderDetailScreen({ route, navigation }: Props) {
               const promise = useOpsProcessStore.getState().completePackaging(orderId, payload, process?.id, payload.bundles);
               navigation.goBack();
               promise.then(res => {
-                if (!res.ok && res.error !== 'already_completed') {
+                if (res.ok || res.error === 'already_completed') {
+                  usePackagingDraftStore.getState().clearDraft(currentDraftKey);
+                } else {
                   Alert.alert('Packaging Failed', friendlyActionError(res.error));
                 }
               }).catch(() => {
@@ -1846,21 +1879,24 @@ export function OrderDetailScreen({ route, navigation }: Props) {
       <ScrollView className="flex-1" contentContainerStyle={{ padding: 20, paddingBottom: 40 }}>
         <View style={modalContainerStyle}>
           {/* Process Tabs */}
-        {orderProcesses.length > 1 && (
+        {multiLoadPipelines.length > 1 && (
           <View className="flex-row flex-wrap gap-2 mb-4">
-            {orderProcesses.map(p => {
-              const isSel = p.id === selectedProcessId;
+            {multiLoadPipelines.map(load => {
+              const isSel = load.processId === selectedProcessId;
               return (
                 <TouchableOpacity
-                  key={p.id}
-                  onPress={() => setSelectedProcessId(p.id)}
-                  className={`px-4 py-2 rounded-xl flex-row items-center border ${isSel ? 'bg-[#994bff] border-[#994bff]' : 'bg-white border-gray-200 shadow-sm'}`}
+                  key={load.processId}
+                  onPress={() => setSelectedProcessId(load.processId)}
+                  className={`px-3.5 py-2 rounded-xl flex-row items-center gap-1.5 border ${isSel ? 'bg-[#994bff] border-[#994bff]' : 'bg-white border-gray-200 shadow-sm'}`}
                 >
-                  <Text className={`font-bold ${isSel ? 'text-white' : 'text-gray-600'}`}>
-                    {p.serviceLabel || p.serviceType}{p.tokenNumber ? ` · T-${p.tokenNumber}` : ''}
+                  <Text className={`font-extrabold text-xs ${isSel ? 'text-white' : 'text-indigo-700'}`}>
+                    {load.loadTag}
+                  </Text>
+                  <Text className={`font-semibold text-xs ${isSel ? 'text-purple-100' : 'text-gray-600'}`}>
+                    · {load.currentStepLabel}{load.tokenNumber ? ` · T-${load.tokenNumber}` : ''}
                   </Text>
                 </TouchableOpacity>
-              )
+              );
             })}
           </View>
         )}
@@ -2492,6 +2528,14 @@ export function OrderDetailScreen({ route, navigation }: Props) {
           </View>
         )}
 
+        {isSupervisor && multiLoadPipelines.length > 1 && (
+          <MultiLoadPipelineCard
+            pipelines={multiLoadPipelines}
+            selectedProcessId={selectedProcessId}
+            onSelectLoad={setSelectedProcessId}
+          />
+        )}
+
         {renderActionState()}
 
         {/* Garment Count & Scan Details Card */}
@@ -2728,7 +2772,7 @@ export function OrderDetailScreen({ route, navigation }: Props) {
         )}
         
         {/* Step-by-Step Stage Timings & Timeline */}
-        {(multiLoadTimings.length > 1 || timelineEvents.length > 0) && (
+        {!(isSupervisor && multiLoadPipelines.length > 1) && (multiLoadTimings.length > 1 || timelineEvents.length > 0) && (
           <View className="bg-white rounded-xl p-5 shadow-sm border border-gray-100 mt-1 mb-4">
             <View className="flex-row items-center justify-between mb-4">
               <View className="flex-row items-center gap-2">

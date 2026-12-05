@@ -1,36 +1,79 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { View, Text, TouchableOpacity, Image, Alert, ActivityIndicator } from 'react-native';
 import { ScanLine, CheckCircle2, Camera, Video, Package, ChevronRight } from 'lucide-react-native';
 import * as ImagePicker from 'expo-image-picker';
 import { QRScanner } from './QRScanner';
 import { uploadMediaToStorage } from '../utils/firebaseUpload';
+import { usePackagingDraftStore } from '../store/packagingDraftStore';
+import {
+  PackagingWizardStep,
+  addScannedSeq,
+  hasPackagingDraftProgress,
+  packagingDraftKey,
+  sanitizePackagingDraft,
+  toggleScannedSeq,
+} from '../utils/packagingDraft';
 
 interface PackagingVerificationProps {
   orderId: string;
+  processId?: string;
   totalGarments: number;
   onPrint?: (bundles: number) => Promise<boolean>;
   onComplete: (payload: { photos: string[]; videoUrl: string | null; bundles: number }) => void;
 }
 
-type WizardStep = 'evidence' | 'scan' | 'finalize' | 'print';
+export const PackagingVerification = ({
+  orderId,
+  processId,
+  totalGarments,
+  onComplete,
+}: PackagingVerificationProps) => {
+  const draftKey = useMemo(() => packagingDraftKey(orderId, processId), [orderId, processId]);
+  const savedDraft = usePackagingDraftStore(s => s.drafts[draftKey]);
+  const patchDraft = usePackagingDraftStore(s => s.patchDraft);
+  const addPhoto = usePackagingDraftStore(s => s.addPhoto);
+  const setDraftVideoUrl = usePackagingDraftStore(s => s.setVideoUrl);
 
-export const PackagingVerification = ({ orderId, totalGarments, onComplete }: PackagingVerificationProps) => {
-  const [step, setStep] = useState<WizardStep>('scan');
+  const draft = useMemo(
+    () => sanitizePackagingDraft(savedDraft, totalGarments),
+    [savedDraft, totalGarments]
+  );
+
+  const step: PackagingWizardStep = draft.step;
+  const photos = draft.photos;
+  const videoUrl = draft.videoUrl;
+  const bundles = draft.bundles;
+  const scanned = useMemo(() => new Set(draft.scannedSeqs), [draft.scannedSeqs]);
+
+  // Track whether this mount resumed an existing saved draft
+  const resumedRef = useRef<boolean>(hasPackagingDraftProgress(savedDraft));
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  // Transient local-only UI state (in-flight upload previews + scanner modal)
   const [uploadingCount, setUploadingCount] = useState(0);
   const uploading = uploadingCount > 0;
-  
-  // Evidence state: separate local file:// previews (instant 0ms thumbnail) from uploaded remote URLs
-  const [photoPreviews, setPhotoPreviews] = useState<string[]>([]);
-  const [photos, setPhotos] = useState<string[]>([]);
+  const [pendingPhotoPreviews, setPendingPhotoPreviews] = useState<string[]>([]);
   const [videoPreviewUri, setVideoPreviewUri] = useState<string | null>(null);
-  const [videoUrl, setVideoUrl] = useState<string | null>(null);
-
-  // Scan state
-  const [scanned, setScanned] = useState<Set<number>>(new Set());
   const [showScanner, setShowScanner] = useState(false);
 
-  // Finalize state
-  const [bundles, setBundles] = useState<number>(0);
+  const setStep = (nextStep: PackagingWizardStep) => {
+    patchDraft(draftKey, { step: nextStep });
+  };
+
+  const setBundles = (nextBundles: number) => {
+    patchDraft(draftKey, { bundles: Math.max(0, nextBundles) });
+  };
+
+  const setAllScanned = () => {
+    const allSeqs = Array.from({ length: totalGarments }, (_, i) => i + 1);
+    patchDraft(draftKey, { scannedSeqs: allSeqs });
+  };
 
   const captureMedia = async (isVideo: boolean) => {
     const perm = await ImagePicker.requestCameraPermissionsAsync();
@@ -53,87 +96,100 @@ export const PackagingVerification = ({ orderId, totalGarments, onComplete }: Pa
     if (!result.canceled && result.assets && result.assets.length > 0) {
       const uri = result.assets[0].uri;
       // Preview local file:// URI immediately without waiting for network upload
-      if (isVideo) {
-        setVideoPreviewUri(uri);
-      } else {
-        setPhotoPreviews(prev => [...prev, uri]);
+      if (isMountedRef.current) {
+        if (isVideo) {
+          setVideoPreviewUri(uri);
+        } else {
+          setPendingPhotoPreviews(prev => [...prev, uri]);
+        }
+        setUploadingCount(c => c + 1);
       }
 
-      setUploadingCount(c => c + 1);
       try {
         const downloadUrl = await uploadMediaToStorage(uri, `packaging_proofs/${orderId}`, isVideo);
+        // Always persist uploaded remote URL even if component unmounted mid-upload
         if (isVideo) {
-          setVideoUrl(downloadUrl);
+          setDraftVideoUrl(draftKey, downloadUrl);
+          if (isMountedRef.current) setVideoPreviewUri(null);
         } else {
-          setPhotos(prev => [...prev, downloadUrl]);
+          addPhoto(draftKey, downloadUrl);
+          if (isMountedRef.current) {
+            setPendingPhotoPreviews(prev => prev.filter(p => p !== uri));
+          }
         }
       } catch {
-        if (isVideo) {
-          setVideoPreviewUri(null);
-        } else {
-          setPhotoPreviews(prev => prev.filter(p => p !== uri));
+        if (isMountedRef.current) {
+          if (isVideo) {
+            setVideoPreviewUri(null);
+          } else {
+            setPendingPhotoPreviews(prev => prev.filter(p => p !== uri));
+          }
+          Alert.alert('Upload Failed', 'Failed to upload media to server.');
         }
-        Alert.alert('Upload Failed', 'Failed to upload media to server.');
       } finally {
-        setUploadingCount(c => Math.max(0, c - 1));
+        if (isMountedRef.current) {
+          setUploadingCount(c => Math.max(0, c - 1));
+        }
       }
     }
   };
 
   const handleScan = (data: string) => {
-    setScanned(prev => {
-      let seq: number | null = null;
-      
-      // If it's a real tag with a colon
-      if (typeof data === 'string' && data.includes(':')) {
-        const parts = data.split(':');
-        const parsedSeq = parseInt(parts[2], 10);
-        if (!isNaN(parsedSeq) && parsedSeq >= 1 && parsedSeq <= totalGarments) {
-          if (!prev.has(parsedSeq)) {
-            seq = parsedSeq;
-          }
+    const currentSeqs = sanitizePackagingDraft(
+      usePackagingDraftStore.getState().drafts[draftKey],
+      totalGarments
+    ).scannedSeqs;
+    const prev = new Set(currentSeqs);
+    let seq: number | null = null;
+
+    // If it's a real tag with a colon
+    if (typeof data === 'string' && data.includes(':')) {
+      const parts = data.split(':');
+      const parsedSeq = parseInt(parts[2], 10);
+      if (!isNaN(parsedSeq) && parsedSeq >= 1 && parsedSeq <= totalGarments) {
+        if (!prev.has(parsedSeq)) {
+          seq = parsedSeq;
         }
       }
-      
-      // If no valid sequence found in QR, or if this tag/dummy QR was already scanned,
-      // pick the next un-scanned sequence number so keeping camera placed on dummy QR
-      // advances smoothly without freezing!
-      if (seq === null) {
-        const nextSeq = Array.from({ length: totalGarments }).findIndex((_, i) => !prev.has(i + 1)) + 1;
-        if (nextSeq > 0) {
-          seq = nextSeq;
-        } else {
-          // All already scanned!
-          setShowScanner(false);
-          return prev;
-        }
+    }
+
+    // If no valid sequence found in QR, or if this tag/dummy QR was already scanned,
+    // pick the next un-scanned sequence number so keeping camera placed on dummy QR
+    // advances smoothly without freezing!
+    if (seq === null) {
+      const nextSeq = Array.from({ length: totalGarments }).findIndex((_, i) => !prev.has(i + 1)) + 1;
+      if (nextSeq > 0) {
+        seq = nextSeq;
+      } else {
+        // All already scanned!
+        setShowScanner(false);
+        return;
       }
+    }
 
-      const newScanned = new Set(prev);
-      newScanned.add(seq);
+    const updatedSeqs = addScannedSeq(currentSeqs, seq, totalGarments);
+    patchDraft(draftKey, { scannedSeqs: updatedSeqs });
 
-      if (newScanned.size >= totalGarments) {
-        setTimeout(() => {
-          setShowScanner(false);
-        }, 400);
-      }
-
-      return newScanned;
-    });
+    if (updatedSeqs.length >= totalGarments) {
+      setTimeout(() => {
+        if (isMountedRef.current) setShowScanner(false);
+      }, 400);
+    }
   };
 
   const renderEvidenceStep = () => {
     const canProceed = photos.length > 0 && Boolean(videoUrl);
-    
+    const displayPhotos = [...photos, ...pendingPhotoPreviews];
+
     return (
       <View>
-        <Text className="text-gray-500 text-sm mb-4">Step 1: Capture photos and a short video (max 15s) to verify ironing and packaging quality.</Text>
-        
+        <Text className="text-gray-500 text-sm mb-4">Step 2: Capture photos and a short video (max 15s) to verify ironing and packaging quality.</Text>
+
         <View className="flex-row gap-3 mb-4">
           {[0, 1].map((idx) => {
-            const displayUri = photoPreviews[idx] || photos[idx];
+            const displayUri = displayPhotos[idx];
             return (
-              <TouchableOpacity 
+              <TouchableOpacity
                 key={idx}
                 onPress={() => !displayUri ? captureMedia(false) : null}
                 disabled={Boolean(displayUri)}
@@ -152,7 +208,7 @@ export const PackagingVerification = ({ orderId, totalGarments, onComplete }: Pa
           })}
         </View>
 
-        <TouchableOpacity 
+        <TouchableOpacity
           onPress={() => !videoPreviewUri && !videoUrl ? captureMedia(true) : null}
           disabled={Boolean(videoPreviewUri || videoUrl)}
           className={`h-16 rounded-xl flex-row items-center justify-center gap-2 mb-6 border-2 ${videoUrl ? 'border-green-500 bg-green-50' : videoPreviewUri ? 'border-amber-400 bg-amber-50' : 'border-dashed border-blue-300 bg-blue-50'}`}
@@ -181,25 +237,25 @@ export const PackagingVerification = ({ orderId, totalGarments, onComplete }: Pa
     const allScanned = scanned.size >= totalGarments;
     return (
       <View>
-        <Text className="text-gray-500 text-sm mb-4">Step 2: Scan and untag every garment before packaging.</Text>
-        
+        <Text className="text-gray-500 text-sm mb-4">Step 1: Scan and untag every garment before packaging.</Text>
+
         <View className="flex-row items-center justify-between bg-blue-50 p-4 rounded-xl mb-4 border border-blue-100">
           <View>
             <Text className="text-blue-800 font-bold text-2xl">{scanned.size} / {totalGarments}</Text>
             <Text className="text-blue-600 text-xs uppercase tracking-wider">Garments Scanned</Text>
           </View>
-          
+
           <View className="flex-row items-center gap-2">
             {!allScanned && (
               <TouchableOpacity
-                onPress={() => setScanned(new Set(Array.from({ length: totalGarments }, (_, i) => i + 1)))}
+                onPress={setAllScanned}
                 className="px-3 py-2 rounded-xl bg-blue-100 border border-blue-200 active:bg-blue-200"
               >
                 <Text className="text-blue-700 font-bold text-xs">⚡ Verify All</Text>
               </TouchableOpacity>
             )}
             {!allScanned ? (
-              <TouchableOpacity 
+              <TouchableOpacity
                 onPress={() => setShowScanner(true)}
                 className="w-12 h-12 rounded-full bg-blue-500 items-center justify-center shadow-sm"
               >
@@ -212,21 +268,17 @@ export const PackagingVerification = ({ orderId, totalGarments, onComplete }: Pa
             )}
           </View>
         </View>
-        
+
         <View className="flex-row flex-wrap gap-2 mb-6">
           {Array.from({ length: totalGarments }).map((_, i) => {
             const seq = i + 1;
             const isScanned = scanned.has(seq);
             return (
-              <TouchableOpacity 
-                key={i} 
+              <TouchableOpacity
+                key={i}
                 onPress={() => {
-                  setScanned(prev => {
-                    const next = new Set(prev);
-                    if (next.has(seq)) next.delete(seq);
-                    else next.add(seq);
-                    return next;
-                  });
+                  const nextSeqs = toggleScannedSeq(draft.scannedSeqs, seq, totalGarments);
+                  patchDraft(draftKey, { scannedSeqs: nextSeqs });
                 }}
                 className={`w-10 h-10 rounded-lg items-center justify-center border-2 active:opacity-75 ${isScanned ? 'bg-green-100 border-green-500' : 'bg-gray-50 border-gray-200'}`}
               >
@@ -253,21 +305,21 @@ export const PackagingVerification = ({ orderId, totalGarments, onComplete }: Pa
     return (
       <View>
         <Text className="text-gray-500 text-sm mb-4">Step 3: Enter the final number of bundles or hangers for delivery.</Text>
-        
+
         <View className="flex-row items-center justify-between bg-gray-50 p-4 rounded-xl mb-6 border border-gray-200">
           <View className="flex-row items-center gap-2">
             <Package color="#64748B" size={20} />
             <Text className="text-gray-700 font-medium">Total Bundles</Text>
           </View>
           <View className="flex-row items-center gap-4">
-            <TouchableOpacity 
+            <TouchableOpacity
               onPress={() => setBundles(Math.max(0, bundles - 1))}
               className="w-10 h-10 rounded-full bg-white border border-gray-300 items-center justify-center"
             >
               <Text className="text-xl font-medium text-gray-600">-</Text>
             </TouchableOpacity>
             <Text className="text-2xl font-bold w-8 text-center text-gray-900">{bundles}</Text>
-            <TouchableOpacity 
+            <TouchableOpacity
               onPress={() => setBundles(bundles + 1)}
               className="w-10 h-10 rounded-full bg-blue-500 items-center justify-center shadow-sm"
             >
@@ -298,27 +350,34 @@ export const PackagingVerification = ({ orderId, totalGarments, onComplete }: Pa
   return (
     <View className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 mb-4 min-h-[400px]">
       {showScanner && (
-        <QRScanner 
-          visible={showScanner} 
+        <QRScanner
+          visible={showScanner}
           actionType="Packaging Untagging"
-          onScan={handleScan} 
-          onClose={() => setShowScanner(false)} 
+          onScan={handleScan}
+          onClose={() => setShowScanner(false)}
           continuous={true}
           progressText={`${scanned.size} / ${totalGarments} Garments Untagged`}
           currentCount={scanned.size}
           totalCount={totalGarments}
           onManualScanNext={() => handleScan('DUMMY')}
           onBypassAll={() => {
-            setScanned(new Set(Array.from({ length: totalGarments }, (_, i) => i + 1)));
+            setAllScanned();
             setShowScanner(false);
           }}
         />
       )}
       <View className="flex-row items-center justify-between mb-4 border-b border-gray-100 pb-3">
-        <Text className="text-gray-900 font-bold text-lg">Packaging Verification</Text>
+        <View className="flex-row items-center gap-2">
+          <Text className="text-gray-900 font-bold text-lg">Packaging Verification</Text>
+          {resumedRef.current && (
+            <View className="bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+              <Text className="text-emerald-700 text-[10px] font-bold">Saved</Text>
+            </View>
+          )}
+        </View>
         <Text className="text-sm font-bold text-blue-600 uppercase">Step {step === 'scan' ? 1 : step === 'evidence' ? 2 : 3} of 3</Text>
       </View>
-      
+
       {step === 'scan' && renderScanStep()}
       {step === 'evidence' && renderEvidenceStep()}
       {step === 'finalize' && renderFinalizeStep()}

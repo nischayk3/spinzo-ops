@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { aggregateMultiLoadOrder } from '../multiLoad';
+import {
+  aggregateMultiLoadOrder,
+  buildMultiLoadPipelines,
+  formatLoadBadge,
+  resolveParentOrderId,
+  sortSplitProcesses,
+} from '../multiLoad';
+import type { OpsProcess } from '../opsProcess';
 
 describe('aggregateMultiLoadOrder', () => {
   it('handles a single-load live order', () => {
@@ -191,5 +198,122 @@ describe('aggregateMultiLoadOrder', () => {
     expect(res.photos).toEqual([]);
     expect(res.videos).toEqual([]);
     expect(res.loadTimings).toEqual([]);
+  });
+});
+
+describe('multiLoad pipeline helpers', () => {
+  it('resolves parentOrderId before orderId and id prefix', () => {
+    expect(resolveParentOrderId({ id: 'ord1__wash__2', orderId: 'ord1__wash__2', parentOrderId: 'ord1' })).toBe('ord1');
+    expect(resolveParentOrderId({ id: 'ord2__load_1', orderId: 'ord2' })).toBe('ord2');
+    expect(resolveParentOrderId({ id: 'ord3__load_2' })).toBe('ord3');
+    expect(resolveParentOrderId(null)).toBe('');
+  });
+
+  it('sorts split processes by loadIndex ascending and formats badges', () => {
+    const sorted = sortSplitProcesses([
+      { id: 'o__3', loadIndex: 3 },
+      { id: 'o__1', loadIndex: 1 },
+      { id: 'o__2', loadIndex: 2 },
+    ]);
+    expect(sorted.map(p => p.id)).toEqual(['o__1', 'o__2', 'o__3']);
+    expect(formatLoadBadge(2, 3, 'Wash & Iron')).toBe('Load 2/3 · Wash & Iron');
+    expect(formatLoadBadge(1, 3)).toBe('Load 1/3');
+  });
+
+  it('builds full stage pipelines for all 3 split loads with state, assignee, machine, and timings', () => {
+    const steps = ['tagging', 'getting_washed', 'getting_dried', 'getting_ironed', 'packaging'];
+    const procs: OpsProcess[] = [
+      {
+        id: 'ord_18kg__load_3',
+        orderId: 'ord_18kg',
+        parentOrderId: 'ord_18kg',
+        serviceType: 'wash_iron',
+        serviceLabel: 'Wash & Iron',
+        steps,
+        currentIndex: 0,
+        status: 'tagging',
+        loadIndex: 3,
+        loadCount: 3,
+        siblingCount: 3,
+        stages: {
+          tagging: { queuedAt: 1000 },
+        },
+        garments: { count: 6 },
+      },
+      {
+        id: 'ord_18kg__load_1',
+        orderId: 'ord_18kg',
+        parentOrderId: 'ord_18kg',
+        serviceType: 'wash_iron',
+        serviceLabel: 'Wash & Iron',
+        steps,
+        currentIndex: 5,
+        status: 'done',
+        loadIndex: 1,
+        loadCount: 3,
+        siblingCount: 3,
+        stages: {
+          tagging: { assigneeName: 'Ravi', completedAt: 2000, acceptToCompleteMin: 4 },
+          getting_washed: { assigneeName: 'Ravi', machineName: 'Washer 1', completedAt: 3000, startToCompleteMin: 36 },
+          getting_dried: { assigneeName: 'Amit', machineName: 'Dryer 1', completedAt: 4000, startToCompleteMin: 40 },
+          getting_ironed: { assigneeName: 'Sita', completedAt: 5000, acceptToCompleteMin: 15 },
+          packaging: { assigneeName: 'Ravi', completedAt: 6000, acceptToCompleteMin: 5 },
+        },
+        garments: { count: 8 },
+      },
+      {
+        id: 'ord_18kg__load_2',
+        orderId: 'ord_18kg',
+        parentOrderId: 'ord_18kg',
+        serviceType: 'wash_iron',
+        serviceLabel: 'Wash & Iron',
+        steps,
+        currentIndex: 1,
+        status: 'getting_washed',
+        loadIndex: 2,
+        loadCount: 3,
+        siblingCount: 3,
+        stages: {
+          tagging: { assigneeName: 'Ravi', completedAt: 2100, acceptToCompleteMin: 5 },
+          getting_washed: { assigneeName: 'Amit', machineName: 'Washer 2', startedAt: 2500 },
+        },
+        garments: { count: 7 },
+      },
+    ];
+
+    const pipelines = buildMultiLoadPipelines(procs);
+    expect(pipelines).toHaveLength(3);
+    expect(pipelines.map(p => p.loadTag)).toEqual(['Load 1/3', 'Load 2/3', 'Load 3/3']);
+
+    // Load 1: all 5 stages done
+    expect(pipelines[0].isDone).toBe(true);
+    expect(pipelines[0].currentStepLabel).toBe('Done');
+    expect(pipelines[0].stages).toHaveLength(5);
+    expect(pipelines[0].stages.every(s => s.state === 'done')).toBe(true);
+
+    // Load 2: tagging done, washing active (Washer 2, Amit), drying/ironing/packaging pending
+    expect(pipelines[1].isDone).toBe(false);
+    expect(pipelines[1].currentStep).toBe('getting_washed');
+    expect(pipelines[1].currentStepLabel).toBe('Washing');
+    expect(pipelines[1].currentAssigneeName).toBe('Amit');
+    expect(pipelines[1].currentMachineName).toBe('Washer 2');
+    expect(pipelines[1].stages.map(s => s.state)).toEqual([
+      'done',
+      'active',
+      'pending',
+      'pending',
+      'pending',
+    ]);
+
+    // Load 3: tagging active (unassigned), remaining 4 stages pending
+    expect(pipelines[2].currentStep).toBe('tagging');
+    expect(pipelines[2].currentStepLabel).toBe('Tagging');
+    expect(pipelines[2].stages.map(s => s.state)).toEqual([
+      'active',
+      'pending',
+      'pending',
+      'pending',
+      'pending',
+    ]);
   });
 });

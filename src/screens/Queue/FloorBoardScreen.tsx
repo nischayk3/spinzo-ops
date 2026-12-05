@@ -9,7 +9,13 @@ import { useAuthStore } from '../../store/authStore';
 import { ACTIVE_STATUSES, FeedOrder, serviceSummary, orderTotal, parseOrderTokens, matchOrderSearch, getPickupInfo, timeAgo, formatDateTime, isToday, isWithinDeliverySlot, getDeliveryTargetTimestamp, isExpressOrder } from '../../utils/orderFeed';
 import { computeOrderUrgency, compareOrdersForOps, type OrderUrgencyInfo } from '../../utils/orderUrgency';
 import { stepLabel, currentStep, isDone, type OpsProcess } from '../../utils/opsProcess';
-import { aggregateMultiLoadOrder } from '../../utils/multiLoad';
+import {
+  aggregateMultiLoadOrder,
+  buildMultiLoadPipelines,
+  resolveParentOrderId,
+  sortSplitProcesses,
+} from '../../utils/multiLoad';
+import { WorkflowSteps } from '../../components/WorkflowSteps';
 import { AssignHelperModal } from '../../components/Supervisor/AssignHelperModal';
 import { AssignRiderModal } from '../../components/Supervisor/AssignRiderModal';
 import { useResponsive } from '../../utils/useResponsive';
@@ -117,13 +123,16 @@ export function FloorBoardScreen() {
   const processesByOrderId = useMemo(() => {
     const map = new Map<string, OpsProcess[]>();
     for (const proc of processes) {
-      const parentId =
-        proc.orderId ||
-        (typeof proc.id === 'string' && proc.id.includes('__') ? proc.id.split('__')[0] : proc.id);
+      const parentId = resolveParentOrderId(proc);
       if (!parentId) continue;
       const list = map.get(parentId);
       if (list) list.push(proc);
       else map.set(parentId, [proc]);
+    }
+    for (const [key, list] of map.entries()) {
+      if (list.length > 1) {
+        map.set(key, sortSplitProcesses(list));
+      }
     }
     return map;
   }, [processes]);
@@ -780,7 +789,7 @@ export function FloorBoardScreen() {
                     )}
                   </View>
 
-                  {item.status === 'processing' && item.processingStep && (() => {
+                  {item.status === 'processing' && item.processingStep && orderProcs.length <= 1 && (() => {
                     const proc = getOrderProcess(item.id);
                     const cur = proc ? currentStep(proc) : null;
                     const curStg = cur && proc?.stages?.[cur] ? (proc.stages[cur] as any) : null;
@@ -932,6 +941,71 @@ export function FloorBoardScreen() {
                     );
                   })()}
                 </View>
+
+                {/* Split Loads Per-Load Staging Breakdown */}
+                {item.status === 'processing' && orderProcs.length > 1 && (() => {
+                  const loadPipelines = buildMultiLoadPipelines(orderProcs);
+                  return (
+                    <View className="bg-indigo-50/40 border border-indigo-100 rounded-xl p-2 mb-1.5 gap-1.5">
+                      {loadPipelines.map((load) => (
+                        <View
+                          key={load.processId}
+                          className="bg-white/90 border border-indigo-100/80 rounded-lg px-2 py-1.5 flex-row items-center justify-between gap-2"
+                        >
+                          <View className="flex-1 min-w-0">
+                            <View className="flex-row items-center gap-1.5 flex-wrap">
+                              <Text className="text-indigo-800 font-extrabold text-[10px]">
+                                {load.loadTag}
+                              </Text>
+                              <View
+                                className={`px-1.5 py-0.5 rounded ${
+                                  load.isDone ? 'bg-green-100' : 'bg-blue-100'
+                                }`}
+                              >
+                                <Text
+                                  className={`font-bold text-[10px] ${
+                                    load.isDone ? 'text-green-800' : 'text-blue-800'
+                                  }`}
+                                >
+                                  {load.currentStepLabel}
+                                </Text>
+                              </View>
+                              {load.currentMachineName && !load.isDone ? (
+                                <Text className="text-purple-700 font-bold text-[10px]">
+                                  · {load.currentMachineName}
+                                </Text>
+                              ) : null}
+                            </View>
+                            <WorkflowSteps steps={load.steps} currentIndex={load.currentIndex} />
+                          </View>
+
+                          {!load.isDone && load.currentStep ? (
+                            <TouchableOpacity
+                              onPress={(e) => {
+                                e?.stopPropagation?.();
+                                openAssignHelper(item.id, load.processId, item.userId, load.currentStep!);
+                              }}
+                              className={`flex-row items-center gap-1 px-2 py-1 rounded border shrink-0 ${
+                                load.currentAssigneeName
+                                  ? 'bg-purple-50 border-purple-200 active:bg-purple-100'
+                                  : 'bg-amber-50 border-amber-200 active:bg-amber-100'
+                              }`}
+                            >
+                              <UserPlus size={10} color={load.currentAssigneeName ? '#994bff' : '#d97706'} />
+                              <Text
+                                className={`font-bold text-[10px] ${
+                                  load.currentAssigneeName ? 'text-purple-800' : 'text-amber-800'
+                                }`}
+                              >
+                                {load.currentAssigneeName || 'Assign'}
+                              </Text>
+                            </TouchableOpacity>
+                          ) : null}
+                        </View>
+                      ))}
+                    </View>
+                  );
+                })()}
 
                 {/* Pickup / Staff Footer */}
                 {(item.pickupNote || (item as any).opsMeta?.pickupNote) ? (

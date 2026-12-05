@@ -1,3 +1,5 @@
+import { OpsProcess, currentStep, isDone, stage, stepLabel } from './opsProcess';
+
 export interface LoadVideoItem {
   url: string;
   processId: string;
@@ -20,6 +22,181 @@ export interface AggregatedMultiLoadData {
   photos: string[];
   videos: LoadVideoItem[];
   loadTimings: LoadTimingSection[];
+}
+
+export type LoadStageState = 'done' | 'active' | 'pending';
+
+export interface LoadPipelineStage {
+  step: string;
+  label: string;
+  state: LoadStageState;
+  assignee?: string;
+  assigneeName?: string;
+  machineName?: string;
+  queuedAt?: unknown;
+  acceptedAt?: unknown;
+  startedAt?: unknown;
+  completedAt?: unknown;
+  durationMs?: number;
+  acceptToCompleteMin?: number;
+  startToCompleteMin?: number;
+  detergentAddedAt?: unknown;
+  softenerAddedAt?: unknown;
+}
+
+export interface LoadPipelineSection {
+  processId: string;
+  loadIndex: number;
+  loadCount: number;
+  loadTag: string;
+  label: string;
+  serviceLabel?: string;
+  tokenNumber?: string;
+  steps: string[];
+  currentIndex: number;
+  currentStep: string | null;
+  currentStepLabel: string;
+  isDone: boolean;
+  currentAssigneeName?: string;
+  currentMachineName?: string;
+  garmentCount: number | null;
+  stages: LoadPipelineStage[];
+}
+
+const DEFAULT_FALLBACK_STEPS = [
+  'tagging',
+  'getting_washed',
+  'getting_dried',
+  'getting_ironed',
+  'packaging',
+];
+
+/**
+ * Resolves the parent order ID for any ops_process document (single or split load).
+ */
+export function resolveParentOrderId(
+  proc: Pick<Partial<OpsProcess>, 'id' | 'orderId' | 'parentOrderId'> | null | undefined
+): string {
+  if (!proc) return '';
+  if (typeof proc.parentOrderId === 'string' && proc.parentOrderId.trim()) {
+    return proc.parentOrderId.trim();
+  }
+  if (typeof proc.orderId === 'string' && proc.orderId.trim()) {
+    return proc.orderId.trim();
+  }
+  const id = typeof proc.id === 'string' ? proc.id.trim() : '';
+  if (!id) return '';
+  return id.includes('__') ? id.split('__')[0] : id;
+}
+
+/**
+ * Stably sorts sibling split-load processes in ascending Load 1..N order.
+ */
+export function sortSplitProcesses<T extends Partial<OpsProcess>>(processes: T[]): T[] {
+  if (!Array.isArray(processes) || processes.length <= 1) return Array.isArray(processes) ? [...processes] : [];
+  return processes
+    .map((proc, idx) => ({
+      proc,
+      loadIndex: inferLoadIndex(proc, idx + 1),
+      originalIdx: idx,
+    }))
+    .sort((a, b) => a.loadIndex - b.loadIndex || a.originalIdx - b.originalIdx)
+    .map((item) => item.proc);
+}
+
+/**
+ * Formats a clear load badge such as "Load 1/3" or "Load 1/3 · Wash & Iron".
+ */
+export function formatLoadBadge(loadIndex: number, loadCount: number, serviceLabel?: string): string {
+  return buildLoadLabel(loadIndex, loadCount, serviceLabel);
+}
+
+/**
+ * Builds the full ordered stage pipeline (e.g. tagging → washing → drying → ironing → packaging,
+ * per each load's steps) for EVERY split load of an order, including each stage's state,
+ * assignee, machine, and timing metrics.
+ */
+export function buildMultiLoadPipelines(orderProcesses: OpsProcess[]): LoadPipelineSection[] {
+  const valid = Array.isArray(orderProcesses) ? orderProcesses.filter(Boolean) : [];
+  if (valid.length === 0) return [];
+
+  const indexed = valid
+    .map((proc, idx) => ({
+      proc,
+      loadIndex: inferLoadIndex(proc, idx + 1),
+      originalIdx: idx,
+    }))
+    .sort((a, b) => a.loadIndex - b.loadIndex || a.originalIdx - b.originalIdx);
+
+  const declaredMaxCount = indexed.reduce((max, item) => {
+    const lc = toFiniteNumber(item.proc.loadCount) ?? toFiniteNumber(item.proc.siblingCount) ?? 0;
+    return Math.max(max, lc);
+  }, 0);
+  const loadCount = Math.max(indexed.length, declaredMaxCount, 1);
+
+  return indexed.map(({ proc, loadIndex }) => {
+    const done = isDone(proc);
+    const steps = Array.isArray(proc.steps) && proc.steps.length > 0 ? proc.steps : DEFAULT_FALLBACK_STEPS;
+    const rawCur = currentStep(proc);
+    const curStep = done ? null : rawCur;
+    const curStage = curStep ? stage(proc, curStep) : undefined;
+    const loadTag = `Load ${loadIndex}/${loadCount}`;
+    const label = buildLoadLabel(loadIndex, loadCount, proc.serviceLabel);
+
+    const stages: LoadPipelineStage[] = steps.map((step, idx) => {
+      const s = stage(proc, step);
+      let state: LoadStageState = 'pending';
+      if (done || idx < proc.currentIndex || Boolean(s?.completedAt)) {
+        state = 'done';
+      } else if (idx === proc.currentIndex) {
+        state = 'active';
+      }
+
+      const computedRunMin =
+        typeof s?.startToCompleteMin === 'number'
+          ? s.startToCompleteMin
+          : typeof s?.durationMs === 'number' && s.durationMs > 0
+            ? Math.round(s.durationMs / 60000)
+            : undefined;
+
+      return {
+        step,
+        label: stepLabel(step),
+        state,
+        assignee: s?.assignee,
+        assigneeName: s?.assigneeName,
+        machineName: s?.machineName,
+        queuedAt: s?.queuedAt,
+        acceptedAt: s?.acceptedAt,
+        startedAt: s?.startedAt,
+        completedAt: s?.completedAt,
+        durationMs: s?.durationMs,
+        acceptToCompleteMin: s?.acceptToCompleteMin,
+        startToCompleteMin: computedRunMin,
+        detergentAddedAt: s?.detergentAddedAt,
+        softenerAddedAt: s?.softenerAddedAt,
+      };
+    });
+
+    return {
+      processId: proc.id,
+      loadIndex,
+      loadCount,
+      loadTag,
+      label,
+      serviceLabel: proc.serviceLabel || proc.serviceType,
+      tokenNumber: proc.tokenNumber,
+      steps,
+      currentIndex: done ? steps.length : proc.currentIndex,
+      currentStep: curStep,
+      currentStepLabel: done ? 'Done' : curStep ? stepLabel(curStep) : stepLabel(proc.status),
+      isDone: done,
+      currentAssigneeName: curStage?.assigneeName,
+      currentMachineName: curStage?.machineName,
+      garmentCount: toFiniteNumber(proc.garments?.count),
+      stages,
+    };
+  });
 }
 
 function inferLoadIndex(proc: any, fallbackIndex: number): number {
