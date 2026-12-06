@@ -1305,5 +1305,38 @@ describe('getTopEligibleTask', () => {
       expect(withMap?.id).toBe(withoutMap?.id);
       expect(elapsedMs).toBeLessThan(100);
     });
+
+    it('skips orphaned ops_process docs whose parent order is absent from active orders (cancelled/delivered)', () => {
+      const zombieProc = makeProcess({
+        id: 'YH3J0W__wash_iron',
+        orderId: 'YH3J0W',
+        steps: ['tagging', 'getting_washed', 'getting_dried', 'getting_ironed', 'packaging'],
+        currentIndex: 0,
+        status: 'tagging',
+        stages: { tagging: { queuedAt: 1000 } },
+      });
+      const liveProc = makeProcess({
+        id: 'LIVE1__wash_fold',
+        orderId: 'LIVE1',
+        steps: ['tagging', 'getting_washed', 'getting_dried', 'packaging'],
+        currentIndex: 0,
+        status: 'tagging',
+        stages: { tagging: { queuedAt: 2000 } },
+      });
+      const activeOrders = [{ id: 'LIVE1', status: 'processing', userId: 'u1' }];
+
+      const task = getTopEligibleTask(
+        [zombieProc, liveProc],
+        activeOrders,
+        'h_abdul',
+        'helper',
+        null,
+        { washers: 2, dryers: 2, ironingStations: 2 },
+        true,
+        ABDUL_PHONE
+      );
+
+      expect(task?.orderId).toBe('LIVE1');
+    });
   });
 });

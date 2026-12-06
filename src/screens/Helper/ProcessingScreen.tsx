@@ -546,6 +546,7 @@ function SupervisorFeed() {
   const subscribeHelperRules = useHelperRulesStore(s => s.subscribe);
   const orders = useOrderFeedStore(s => s.orders);
   const orderByIdRecord = useOrderFeedStore(s => s.orderById);
+  const isFeedLoading = useOrderFeedStore(s => s.isLoading);
   const initializeFeed = useOrderFeedStore(s => s.initialize);
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const { isDesktop, isTablet, maxContainerStyle } = useResponsive();
@@ -609,11 +610,16 @@ function SupervisorFeed() {
   };
 
   const validProcesses = useMemo(() => {
+    // Wait for the initial active-orders snapshot so we never flash "Unknown Customer"
+    // or leak orphaned ops_process docs belonging to cancelled/delivered orders.
+    if (isFeedLoading && orders.length === 0) return [];
     return processes.filter(p => {
-      const o = getOrder(p.orderId);
-      return o?.status !== 'cancelled';
+      if (p.status === 'cancelled' || p.status === 'done') return false;
+      const o = getOrder(p.parentOrderId || p.orderId);
+      if (!o) return false;
+      return o.status !== 'cancelled' && o.status !== 'delivered';
     });
-  }, [processes, getOrder]);
+  }, [processes, getOrder, isFeedLoading, orders.length]);
 
   const counts = useMemo(() => {
     const c: Record<string, { pending: number; mine: number; inProgressOther: number }> = {};

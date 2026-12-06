@@ -9,7 +9,7 @@
 ## 1. Verification Baseline
 
 - **TypeScript (`npx tsc --noEmit`)**: PASS (0 errors)
-- **Unit Tests (`npm run test`)**: PASS (24 test files, 303/303 tests passing)
+- **Unit Tests (`npm run test`)**: PASS (24 test files, 304/304 tests passing)
 - **Cloud Functions (`node --check` + `node --test`)**: PASS (`ops/functions/index.js`, `ops/functions/dispatch.js`, 57/57 dispatch tests passing)
 
 ## 2. Recently Shipped Baseline
@@ -18,6 +18,7 @@
   - **Helper Sync Flow (Wash 36m / Dry 40m)**: Added `"Already Running? Sync Machine Timer (₹50)"` directly beneath Start Washing/Drying in `OrderDetailScreen.tsx` and inside the 5-min `StageNudgeModal.tsx` popup; `MachineTimerSyncModal` lets helpers pick remaining minutes shown on the machine LED display (quick pills + stepper + live preview), capture a mandatory camera photo of the timer display, and optionally mark 3m detergent already added so softener (21m) and unload (30m lock / 36m wash / 40m dry) timers stay accurate.
   - **Tamper-Proof Backend & Automatic ₹50 Fine (`ops/functions/index.js`)**: Extended `opsProcessingAsia` `startStep` to validate `remainingMinutes` + `displayPhotoUrl`, compute `effectiveStartedAt` clamped to `>= assignedAt`, preserve `lateStartSync` on both `ops_process` and aggregated order `stageTimings`/`loadTimings` (surviving delivery), and atomically increment `missedStartCount`, `missedStartFine` (+₹50), and `missedStartEvents` on `ops_attendance/{uid}/shifts/{todayIST}`.
   - **Supervisor Monitoring**: Surfaces `Late Sync (-Xm · ₹50)` tags + tappable display-photo lightbox on `OrderDetailScreen`, `MultiLoadPipelineCard`, and Floor tab cards (`ProcessingScreen`), and rolls `missedStartFine` + `Nx Sync` count into `StaffAttendanceTable`.
+  - **Zombie `Unknown Customer` Guard (`ProcessingScreen.tsx`, `helperEligibility.ts`, +1 unit test)**: Filtered out orphaned `ops_process` docs whose parent order is absent from active `orderFeedStore` (e.g. cancelled/delivered orders left with unclosed `ops_process` docs like 87-day-old `YH3J0WEzlnmHLV30pAbr__wash_iron` & `bWh12PDQCbcrOVIa1PQg__wash_fold`), preventing `Unknown Customer` cards on the Floor Board and preventing helpers from being offered cancelled zombie tasks.
 
 - **Field Feedback Fixes — Packaging Draft Persistence & Supervisor Multi-Load Full Staging (`packagingDraft.ts`, `packagingDraftStore.ts`, `PackagingVerification.tsx`, `multiLoad.ts`, `MultiLoadPipelineCard.tsx`, `OrderDetailScreen.tsx`, `FloorBoardScreen.tsx`, 10 new unit tests)**:
   - **Packaging Progress Persistence**: Added pure `src/utils/packagingDraft.ts` + AsyncStorage-backed Zustand store `src/store/packagingDraftStore.ts` (`spinzo-packaging-drafts-v1`, keyed by `processId` with `orderId` fallback) to persist wizard `step`, untag `scannedSeqs`, already-uploaded remote `photos`/`videoUrl`, and `bundles` across modal unmounts and new order assignment switches (even completing in-flight uploads after unmount); auto-resumes on return to `OrderDetailScreen` and clears only after `completePackaging` succeeds.

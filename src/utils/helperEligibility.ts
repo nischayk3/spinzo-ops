@@ -379,7 +379,10 @@ export function getTopEligibleTask(
     const p = processes[i];
     claimedOrderIds.add(p.orderId);
 
-    const ord = getOrder(p.orderId);
+    const ord = getOrder(p.parentOrderId || p.orderId);
+    // When active orders are loaded, an ops_process with no matching active order
+    // belongs to a cancelled/delivered/deleted order (zombie doc) and must be skipped.
+    if (orders.length > 0 && !ord) continue;
     if (isOrderTerminal(ord?.status)) continue;
     live.push(p);
 
